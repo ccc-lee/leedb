@@ -30,6 +30,12 @@ def main : IO Unit := do
     [.int (-1), .text "中文 ünïcode 😀", .real 0.1])
   let ids := q.rows.toList.map (fun row => toString (row.get! 0))
   IO.println ("found " ++ ", ".intercalate ids)
+  -- A larger blob, every byte value, through a parameter and back.
+  let big : Array UInt8 := Array.ofList ((List.range 1000).map (fun i => (i % 256).toUInt8))
+  let _ ← IO.ofExcept (← db.run "INSERT INTO v (x) VALUES (?)" [.blob big])
+  let b ← IO.ofExcept (← db.query "SELECT x, length(x) FROM v WHERE id = ?" [.int 15])
+  let row := b.rows.get! 0
+  IO.println s!"big blob {row.get! 0 == .blob big} {row.get! 1}"
   db.close
 
 -- expect: last rowid 14
@@ -50,3 +56,4 @@ def main : IO Unit := do
 -- expect: 14 | x'00017f80ff' | blob
 -- expect: round trip: true
 -- expect: found 3, 7, 12
+-- expect: big blob true 1000

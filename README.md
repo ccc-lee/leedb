@@ -13,13 +13,18 @@ Databases for [Lee](https://github.com/ccc-lee/lee) programs, through Lee's `@[e
 
 ## Quick start
 
-With `lee` (2.3 or later), a C compiler and Rust (`cargo`):
+With `lee` (2.13 or later) and a C compiler, SQLite works at once:
 
 ```bash
-sh native/build.sh                # once: the tantivy layer (downloads tantivy from crates.io, ~2 min)
-lee test                          # the tests, on the VM
 lee run examples/Books.lee        # the SQLite example on the VM
+```
+
+Full-text search also needs Rust (`cargo`), once:
+
+```bash
+sh native/build.sh                # the tantivy layer (downloads tantivy from crates.io, ~2 min)
 lee run examples/DocSearch.lee    # the search example: this repository's Markdown, searched
+lee test                          # every test, on the VM
 ```
 
 or as a native program:
@@ -39,9 +44,9 @@ lee add leedb --path ../leedb     # or --git https://github.com/ccc-lee/leedb
 ```
 
 then `import leedb` (the module `Sqlite`) and/or `import leedb.Search`. The `[ffi]` section of leedb's `lee.toml` comes
-along, so `lee build`, `lee run` and `lee test` in your project find the native code by themselves. Run
-`sh native/build.sh` in leedb once first: `[ffi]` applies to the whole package, so even a program that uses only
-`Sqlite` needs the tantivy library to exist ([request 4](doc/lee-requests.md)). The executables `lee build` makes are
+along, so `lee build`, `lee run` and `lee test` in your project find the native code by themselves. For `Search`, run
+`sh native/build.sh` in leedb once first; until then the tantivy library is skipped (`optional = true` in leedb's
+`[ffi]`), `Sqlite` works, and a call into `Search` reports the missing function. The executables `lee build` makes are
 self-contained (tantivy is linked statically, and only into programs that use `Search`).
 
 ## Example
@@ -136,22 +141,11 @@ dictionary, and snippets highlight `<b>檢索</b>` as one piece.
 
 ## How it works
 
-`@[extern_c]` functions take `UInt64`, `Ptr`, `String` and `Bool`, so the shim speaks only those: connections and
-prepared statements are `Ptr`s, integers and reals cross as 64-bit words, text as strings, and blobs as hex text
-(`@[extern_c]` has no byte arrays yet). Every fallible C call records its outcome, and `leedb_error()` returns `""` or
-SQLite's message, which the Lee side turns into `Except IO.Error`.
-
-`lee.toml` tells Lee how to find the shim:
-
-```toml
-[ffi]
-build = ["native/leedb.c", "-lsqlite3"]   # lee build: compiled into the program, libsqlite3 linked
-run = ["native/leedb_run.c"]              # lee run / lee test: compiled to a shared library and loaded
-```
-
-`lee run` compiles `.c` files without extra link flags, so `native/leedb_run.c` builds the same shim with
-`LEEDB_DLOPEN`, which loads `libsqlite3` with `dlopen` (`/usr/lib/libsqlite3.dylib` on macOS, `libsqlite3.so.0` on
-Linux; set `LEEDB_SQLITE` to another path if needed).
+`@[extern_c]` functions take `UInt64`, `Ptr`, `String`, `Bool` and `Array UInt8`, so the shim speaks only those:
+connections and prepared statements are `Ptr`s, integers and reals cross as 64-bit words, text as strings, and blobs
+as byte arrays (a pointer and a length into C; a `malloc`ed buffer back, which Lee copies and frees). Every fallible C
+call records its outcome, and `leedb_error()` returns `""` or SQLite's message, which the Lee side turns into
+`Except IO.Error`.
 
 The search layer (`native/fts/src/lib.rs`) is a Rust crate built as both a static library and a shared one. It
 follows the same rules: indexes, schema builders, documents and hit lists are `Ptr`s; numbers cross as 64-bit words;
@@ -159,10 +153,13 @@ follows the same rules: indexes, schema builders, documents and hit lists are `P
 values come back exactly. `sh native/build.sh` copies the libraries to `native/lib/` (`libleefts.a` for
 `lee build`; `libleefts.so` for `lee run`: a `.dylib` on macOS under that name, which `dlopen` accepts).
 
+`lee.toml` tells Lee where all of it is:
+
 ```toml
 [ffi]
-build = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.a", "-ldl", "-lm"]
-run = ["native/leedb_run.c", "native/lib/libleefts.so"]
+build = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.a", "-ldl", "-lm"]   # lee build: linked in
+run = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.so"]                   # lee run / lee test: loaded
+optional = true                                                                     # skip files not built yet
 ```
 
 ## Tests
@@ -186,9 +183,9 @@ The same files also build natively (`lee build -o build/Basic tests/Basic.lee &&
 
 ## Requests to Lee
 
-What would make leedb simpler is in [doc/lee-requests.md](doc/lee-requests.md): byte arrays over `@[extern_c]` (for
-blobs), link flags for `.c` files in `[ffi] run` (to drop the dlopen variant), and `[ffi]` entries per module or
-optional (so `Sqlite` users need no Rust).
+[doc/lee-requests.md](doc/lee-requests.md) lists what leedb asked of Lee. All four requests were resolved in Lee
+2.13.0 (byte arrays over `@[extern_c]`, link flags in `[ffi] run`, `«…»` names, optional `[ffi]`), and leedb 0.3.0
+uses them: the hex blobs and the dlopen variant of the shim are gone.
 
 ## License
 

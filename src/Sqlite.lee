@@ -33,7 +33,7 @@ namespace C
 
 @[extern_c "leedb_error"] opaque error : IO String
 @[extern_c "leedb_version"] opaque version : IO String
-@[extern_c "leedb_open"] opaque openDb (path : String) : IO Ptr
+@[extern_c "leedb_open"] opaque «open» (path : String) : IO Ptr
 @[extern_c "leedb_close"] opaque close (db : Ptr) : IO Unit
 @[extern_c "leedb_exec"] opaque exec (db : Ptr) (sql : String) : IO Bool
 @[extern_c "leedb_changes"] opaque changes (db : Ptr) : IO UInt64
@@ -45,7 +45,7 @@ namespace C
 @[extern_c "leedb_bind_int"] opaque bindInt (st : Ptr) (i v : UInt64) : IO Bool
 @[extern_c "leedb_bind_real"] opaque bindReal (st : Ptr) (i bits : UInt64) : IO Bool
 @[extern_c "leedb_bind_text"] opaque bindText (st : Ptr) (i : UInt64) (s : String) : IO Bool
-@[extern_c "leedb_bind_blob_hex"] opaque bindBlobHex (st : Ptr) (i : UInt64) (hex : String) : IO Bool
+@[extern_c "leedb_bind_blob"] opaque bindBlob (st : Ptr) (i : UInt64) (b : Array UInt8) : IO Bool
 @[extern_c "leedb_step"] opaque step (st : Ptr) : IO UInt64
 @[extern_c "leedb_column_count"] opaque columnCount (st : Ptr) : IO UInt64
 @[extern_c "leedb_column_name"] opaque columnName (st : Ptr) (i : UInt64) : IO String
@@ -53,7 +53,7 @@ namespace C
 @[extern_c "leedb_column_int"] opaque columnInt (st : Ptr) (i : UInt64) : IO UInt64
 @[extern_c "leedb_column_real"] opaque columnReal (st : Ptr) (i : UInt64) : IO UInt64
 @[extern_c "leedb_column_text"] opaque columnText (st : Ptr) (i : UInt64) : IO String
-@[extern_c "leedb_column_blob_hex"] opaque columnBlobHex (st : Ptr) (i : UInt64) : IO String
+@[extern_c "leedb_column_blob"] opaque columnBlob (st : Ptr) (i : UInt64) : IO (Array UInt8)
 
 end C
 
@@ -137,16 +137,11 @@ def lastError {α : Type} : IO (Except IO.Error α) := do
 /-- The version of the SQLite library in use, such as `3.43.2`. -/
 def version : IO String := C.version
 
-end Sqlite
-
--- `open` is a keyword, so the name is written in full outside the namespace.
 /-- Opens (creating if need be) the database at `path`; `":memory:"` is a
 new database in memory. `file:` URIs work too. -/
-def Sqlite.open (path : String) : IO (Except IO.Error Sqlite.Db) := do
-  let h ← Sqlite.C.openDb path
-  if h.isNull then Sqlite.lastError else return .ok ⟨h⟩
-
-namespace Sqlite
+def «open» (path : String) : IO (Except IO.Error Db) := do
+  let h ← C.open path
+  if h.isNull then lastError else return .ok ⟨h⟩
 
 /-- Closes the connection. -/
 def Db.close (db : Db) : IO Unit := C.close db.h
@@ -167,7 +162,7 @@ def bindOne (st : Ptr) (i : UInt64) : Value → IO Bool
   | .int n => C.bindInt st i (encodeInt n)
   | .real x => C.bindReal st i (UInt64.ofNat x.toBits)
   | .text s => C.bindText st i s
-  | .blob b => C.bindBlobHex st i (Hex.encode b)
+  | .blob b => C.bindBlob st i b
 
 def bindAll (st : Ptr) (i : Nat) : List Value → IO (Except IO.Error Unit)
   | [] => pure (.ok ())
@@ -198,9 +193,7 @@ def column (st : Ptr) (i : UInt64) : IO Value := do
   else if t == 3 then
     return .text (← C.columnText st i)
   else if t == 4 then
-    match Hex.decode (← C.columnBlobHex st i) with
-    | some b => return .blob b
-    | none => return .null
+    return .blob (← C.columnBlob st i)
   else
     return .null
 

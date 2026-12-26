@@ -1,16 +1,18 @@
 [package]
 name = "leedb"
-version = "0.2.0"
+version = "0.3.0"
 description = "Databases for Lee: SQLite (C shim over libsqlite3) and full-text search (tantivy)"
 main = "src/Sqlite.lee"
 
-# `lee build` compiles the shim and links the system's libsqlite3 (macOS: in
-# the SDK; Linux: install libsqlite3-dev). `lee run` and `lee test` compile
-# native/leedb_run.c, the same shim loading libsqlite3 with dlopen, because
-# they build `.c` files without extra link flags (doc/lee-requests.md #2).
-# The Search module's tantivy layer (Rust) is built once by `sh native/build.sh`
+# `lee build` compiles the SQLite shim into the program and links the system's
+# libsqlite3 (macOS: in the SDK; Linux: install libsqlite3-dev); `lee run` and
+# `lee test` compile it to a shared library with the same flag.
+# The Search module's tantivy layer (Rust) is built by `sh native/build.sh`
 # into native/lib/: the static library for `lee build`, the shared one for
-# `lee run` / `lee test`. Projects that depend on leedb get all of it.
+# `lee run` / `lee test`. `optional = true` skips them while they are not
+# built, so Sqlite needs no Rust; calling Search then reports the missing
+# function. Projects that depend on leedb get all of it.
 [ffi]
 build = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.a", "-ldl", "-lm"]
-run = ["native/leedb_run.c", "native/lib/libleefts.so"]
+run = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.so"]
+optional = true

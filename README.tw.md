@@ -12,13 +12,18 @@
 
 ## 快速開始
 
-需要 `lee`（2.3 以上）、C 編譯器與 Rust（`cargo`）：
+有 `lee`（2.13 以上）與 C 編譯器，SQLite 就能直接使用：
 
 ```bash
-sh native/build.sh                # 一次即可：建置 tantivy 層（會從 crates.io 下載 tantivy，約 2 分鐘）
-lee test                          # 在 VM 上跑測試
-lee run examples/Books.lee        # SQLite 範例
+lee run examples/Books.lee        # SQLite 範例（VM）
+```
+
+全文檢索另外需要 Rust（`cargo`），建置一次即可：
+
+```bash
+sh native/build.sh                # 建置 tantivy 層（會從 crates.io 下載 tantivy，約 2 分鐘）
 lee run examples/DocSearch.lee    # 全文檢索範例：搜尋本 repository 的 Markdown 文件
+lee test                          # 在 VM 上跑所有測試
 ```
 
 或編成原生程式：
@@ -37,9 +42,9 @@ lee add leedb --path ../leedb     # 或 --git https://github.com/ccc-lee/leedb
 ```
 
 然後 `import leedb`（即模組 `Sqlite`）及／或 `import leedb.Search`。leedb 的 `lee.toml` 中 `[ffi]` 區段會一起帶入，專案裡
-的 `lee build`、`lee run`、`lee test` 都會自動找到原生程式碼。請先在 leedb 裡跑一次 `sh native/build.sh`：`[ffi]` 對整個套件
-生效，所以只用 `Sqlite` 的程式也需要 tantivy 函式庫存在（[需求 4](doc/lee-requests.md)）。`lee build` 產生的執行檔是獨立的
-（tantivy 靜態連結，而且只會連進有用到 `Search` 的程式）。
+的 `lee build`、`lee run`、`lee test` 都會自動找到原生程式碼。要用 `Search`，先在 leedb 裡跑一次 `sh native/build.sh`；在那之前
+tantivy 函式庫會被略過（leedb 的 `[ffi]` 設了 `optional = true`），`Sqlite` 照常可用，呼叫 `Search` 則會回報缺少該函式。
+`lee build` 產生的執行檔是獨立的（tantivy 靜態連結，而且只會連進有用到 `Search` 的程式）。
 
 ## 範例
 
@@ -130,30 +135,22 @@ def main : IO Unit := do
 
 ## 運作方式
 
-`@[extern_c]` 函式只接受 `UInt64`、`Ptr`、`String` 與 `Bool`，所以 shim 只用這幾種：連線與預備敘述是 `Ptr`，整數與實數以
-64 位元字組傳遞，文字以字串，BLOB 以十六進位文字（`@[extern_c]` 還不支援位元組陣列）。每個可能失敗的 C 呼叫都會記錄結果，
-`leedb_error()` 回傳 `""` 或 SQLite 的訊息，Lee 端再轉成 `Except IO.Error`。
-
-`lee.toml` 告訴 Lee 如何找到 shim：
-
-```toml
-[ffi]
-build = ["native/leedb.c", "-lsqlite3"]   # lee build：編進程式並連結 libsqlite3
-run = ["native/leedb_run.c"]              # lee run／lee test：編成共享函式庫後載入
-```
-
-`lee run` 編譯 `.c` 檔時不加連結參數，所以 `native/leedb_run.c` 以 `LEEDB_DLOPEN` 編譯同一份 shim，用 `dlopen` 載入
-`libsqlite3`（macOS 為 `/usr/lib/libsqlite3.dylib`，Linux 為 `libsqlite3.so.0`；需要時以環境變數 `LEEDB_SQLITE` 指定路徑）。
+`@[extern_c]` 函式接受 `UInt64`、`Ptr`、`String`、`Bool` 與 `Array UInt8`，所以 shim 只用這幾種：連線與預備敘述是 `Ptr`，
+整數與實數以 64 位元字組傳遞，文字以字串，BLOB 以位元組陣列（傳入 C 時是指標加長度；傳回時是 `malloc` 的緩衝區，由 Lee
+複製後釋放）。每個可能失敗的 C 呼叫都會記錄結果，`leedb_error()` 回傳 `""` 或 SQLite 的訊息，Lee 端再轉成 `Except IO.Error`。
 
 檢索層（`native/fts/src/lib.rs`）是一個 Rust crate，同時編成靜態與共享函式庫，遵循同樣的規則：索引、schema builder、文件與
 結果清單都是 `Ptr`；數字以 64 位元字組傳遞；`leefts_error()` 回傳 `""` 或 tantivy 的訊息。搜尋回傳一份結果清單，Lee 逐欄
 讀取，所以值取回時完全相同。`sh native/build.sh` 把函式庫複製到 `native/lib/`（`libleefts.a` 給 `lee build`；`libleefts.so`
 給 `lee run`：在 macOS 上是以這個名字存放的 `.dylib`，`dlopen` 照樣接受）。
 
+`lee.toml` 告訴 Lee 這些檔案在哪裡：
+
 ```toml
 [ffi]
-build = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.a", "-ldl", "-lm"]
-run = ["native/leedb_run.c", "native/lib/libleefts.so"]
+build = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.a", "-ldl", "-lm"]   # lee build：連進程式
+run = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.so"]                   # lee run／lee test：載入
+optional = true                                                                     # 尚未建置的檔案略過
 ```
 
 ## 測試
@@ -174,8 +171,8 @@ lee test
 
 ## 對 Lee 的需求
 
-能讓 leedb 更簡單的 Lee 改進列在 [doc/lee-requests.md](doc/lee-requests.md)：`@[extern_c]` 支援位元組陣列（給 BLOB 用），
-`[ffi] run` 的 `.c` 檔能加連結參數（就能拿掉 dlopen 版本），以及 `[ffi]` 能分模組或設為選用（只用 `Sqlite` 就不需要 Rust）。
+[doc/lee-requests.md](doc/lee-requests.md) 列出 leedb 向 Lee 提出的需求。四項都已在 Lee 2.13.0 解決（`@[extern_c]` 支援位元組
+陣列、`[ffi] run` 可加連結參數、`«…»` 名稱、選用的 `[ffi]`），leedb 0.3.0 已改用：十六進位 BLOB 與 dlopen 版本的 shim 都已移除。
 
 ## 授權
 

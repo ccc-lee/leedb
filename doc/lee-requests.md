@@ -5,10 +5,10 @@ workaround 處理，Lee 改好後再移除。
 
 | # | 需求 | 目前的 workaround | 狀態 |
 |---|---|---|---|
-| 1 | `@[extern_c]` 的參數與結果能是 `Array UInt8`（C 端看到 `const uint8_t *` 加長度，例如拆成兩個參數 `ptr, len`；結果同理由 C 回傳長度與緩衝區，Lee 複製）。SQLite 的 BLOB、雜湊、壓縮等 C 函式庫都以位元組陣列交換資料 | BLOB 以小寫十六進位字串跨越 FFI（Lee 端 `Std.Hex.encode`／`decode`，C 端 `leedb_bind_blob_hex`、`leedb_column_blob_hex`），資料量變兩倍、多一次轉換 | 待 Lee |
-| 2 | `lee.toml` 的 `[ffi] run` 列出的 `.c` 檔，`lee run`／`lee test` 以 `cc -shared -fPIC -O2` 編譯，**不能加連結參數**。在 macOS 上，呼叫外部函式庫（例如 `sqlite3_open_v2`）的 `.c` 檔因此連結失敗（undefined symbols）。希望 `run` 裡以 `-` 開頭的項目（`-lsqlite3`、`-L…`、`-framework X`）傳給編譯 `.c` 的 `cc`，或另設 `run_flags = ["-lsqlite3"]` | `native/leedb_run.c` 定義 `LEEDB_DLOPEN` 後 `#include "leedb.c"`：同一份 shim 改用 `dlopen`／`dlsym` 取得 SQLite 的函式（`[ffi] run = ["native/leedb_run.c"]`）；`lee build` 仍直接連結 `-lsqlite3` | 待 Lee |
-| 3 | （低優先）支援 Lean 的 `«…»` 名稱，讓關鍵字也能當名稱：`def «open» …` 目前報 `expected a name, found 'open'`。leedb 的 API 需要 `Sqlite.open` | 在 namespace 外面寫全名 `def Sqlite.open (path : String) …`（可行） | 待 Lee（低優先） |
-| 4 | 套件的 `[ffi]` 能分模組或設為選用。leedb 有兩個模組：`Sqlite`（C shim，只需系統的 libsqlite3）與 `Search`（tantivy，需先以 cargo 建置 Rust 靜態函式庫）。`[ffi]` 對整個套件生效，所以只用 `Sqlite` 的程式也要先 `sh native/build.sh`：`lee run` 會因 `cannot load 'native/lib/libleefts.so'` 失敗，`lee build` 會因找不到 `native/lib/libleefts.a` 失敗。希望例如 `[ffi.Search]`（只有 import 了 `Search` 的程式才帶入）、或 `optional = true`（檔案不存在就略過，等到真的呼叫該 C 函式才報錯） | README 註明使用 leedb 前先跑一次 `sh native/build.sh`（需要 cargo）；或把 tantivy 拆成另一個套件 | 待 Lee |
+| 1 | `@[extern_c]` 的參數與結果能是 `Array UInt8`（C 端看到 `const uint8_t *` 加長度，例如拆成兩個參數 `ptr, len`；結果同理由 C 回傳長度與緩衝區，Lee 複製）。SQLite 的 BLOB、雜湊、壓縮等 C 函式庫都以位元組陣列交換資料 | 不再需要：BLOB 以 `Array UInt8` 直接傳遞（`leedb_bind_blob`、`leedb_column_blob`），十六進位路徑已移除 | 已解決（Lee 2.13.0；leedb 0.3.0 改用） |
+| 2 | `lee.toml` 的 `[ffi] run` 列出的 `.c` 檔，`lee run`／`lee test` 以 `cc -shared -fPIC -O2` 編譯，**不能加連結參數**。在 macOS 上，呼叫外部函式庫（例如 `sqlite3_open_v2`）的 `.c` 檔因此連結失敗（undefined symbols）。希望 `run` 裡以 `-` 開頭的項目（`-lsqlite3`、`-L…`、`-framework X`）傳給編譯 `.c` 的 `cc`，或另設 `run_flags = ["-lsqlite3"]` | 不再需要：`[ffi] run = ["native/leedb.c", "-lsqlite3", …]`；`native/leedb_run.c`（dlopen 版本）已刪除 | 已解決（Lee 2.13.0；leedb 0.3.0 改用） |
+| 3 | （低優先）支援 Lean 的 `«…»` 名稱，讓關鍵字也能當名稱：`def «open» …` 目前報 `expected a name, found 'open'`。leedb 的 API 需要 `Sqlite.open` | 不再需要：`namespace Sqlite` 裡直接 `def «open»` | 已解決（Lee 2.13.0；leedb 0.3.0 改用） |
+| 4 | 套件的 `[ffi]` 能分模組或設為選用。leedb 有兩個模組：`Sqlite`（C shim，只需系統的 libsqlite3）與 `Search`（tantivy，需先以 cargo 建置 Rust 靜態函式庫）。`[ffi]` 對整個套件生效，所以只用 `Sqlite` 的程式也要先 `sh native/build.sh`：`lee run` 會因 `cannot load 'native/lib/libleefts.so'` 失敗，`lee build` 會因找不到 `native/lib/libleefts.a` 失敗。希望例如 `[ffi.Search]`（只有 import 了 `Search` 的程式才帶入）、或 `optional = true`（檔案不存在就略過，等到真的呼叫該 C 函式才報錯） | 不再需要：`[ffi]` 設 `optional = true`；未跑 `sh native/build.sh` 時 `examples/Books.lee` 照樣可 `lee run`／`lee build` | 已解決（Lee 2.13.0；leedb 0.3.0 改用） |
 
 ## 最小重現
 
