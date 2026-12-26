@@ -64,6 +64,12 @@ uint64_t leedb_open(const char *path) {
         if (db) sqlite3_close_v2(db);
         return 0;
     }
+    /* Standard SQL: "x" is always an identifier, never a string literal, so
+     * a misspelt column is an error instead of a constant (SQLite 3.29+). */
+#ifdef SQLITE_DBCONFIG_DQS_DML
+    sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, 0, (int *)0);
+    sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, 0, (int *)0);
+#endif
     return (uint64_t)(uintptr_t)db;
 }
 

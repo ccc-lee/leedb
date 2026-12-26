@@ -1,0 +1,119 @@
+-- The query builder's SQL in each dialect: quoting, placeholders, upserts,
+-- limits, DDL types. Pure: no database needed.
+
+import Sql
+
+open Sql
+
+def pr {α : Type} [ToSql α] (d : Dialect) (q : α) : IO Unit := do
+  let (s, ps) := toSql d q
+  IO.println s
+  unless ps.isEmpty do IO.println ("  " ++ toString (ps.map toString))
+
+def all3 {α : Type} [ToSql α] (q : α) : IO Unit := do
+  pr .sqlite q
+  pr .postgres q
+  pr .mysql q
+
+def main : IO Unit := do
+  let q := Sql.from "users"
+    |>.select [col "name", (count (col "o.id")).as "orders"]
+    |>.leftJoinAs "orders" "o" (col "o.user_id" =. col "users.id")
+    |>.filter (col "age" >=. 18 &&. (col "name" ~. str "A%" ||. col "vip" =. bool true))
+    |>.filter (isIn (col "country") [str "TW", str "JP"])
+    |>.groupBy [col "users.id"]
+    |>.having (count (col "o.id") >. 2)
+    |>.orderByDesc (col "orders")
+    |>.page 2 10
+  all3 q
+  all3 (Sql.from "t" |>.offset 5)
+  all3 (Sql.from "t" |>.select [col "a" ++. str "!" , col "b" *. 2 +. -1] |>.distinct)
+  all3 (Sql.from "t" |>.filter (isNull (col "a") &&. notIn (col "b") [] &&. between (col "c") 1 9))
+  all3 (Sql.from "t" |>.filter (raw "a ? b" [.text "it's"]))
+  all3 (Sql.from "we\"ird" |>.select [col "x`y"])
+  all3 ((insertInto "users" [("name", str "Ann"), ("age", int 30)]).orIgnore)
+  all3 ((insertInto "users" [("id", int 1), ("name", str "Ann")]).upsert ["id"] |>.returning ["id"])
+  all3 (insertRows "p" ["x", "y"] [[1, 2], [3, 4]])
+  all3 (Sql.update "users" [("age", col "age" +. 1)] |>.filter (col "id" =. 7) |>.set "seen" (bool false))
+  all3 (Sql.deleteFrom "users" |>.filter (col "age" <. 0))
+  all3 (Sql.deleteFrom "users")
+  let cols := [Column.id "id", (Column.text "name").notNull.unique, (Column.real "score").default (.real 0.5),
+               (Column.blob "pic").default (.blob #[1, 255]), (Column.bool "vip").default (.int 0),
+               (Column.integer "team").referencesCascade "teams" "id", (Column.text "note").default (.text "it's")]
+  IO.println (createTable .sqlite "users" cols)
+  IO.println (createTable .postgres "users" cols)
+  IO.println (createTable .mysql "users" cols)
+  IO.println (createIndex .postgres "users_name" "users" ["name"] true)
+  IO.println (createIndex .mysql "users_name" "users" ["name"] false)
+
+-- expect: SELECT "name", count("o"."id") AS "orders" FROM "users" LEFT JOIN "orders" AS "o" ON ("o"."user_id" = "users"."id") WHERE ((("age" >= ?) AND (("name" LIKE ?) OR ("vip" = ?))) AND ("country" IN (?, ?))) GROUP BY "users"."id" HAVING (count("o"."id") > ?) ORDER BY "orders" DESC LIMIT ? OFFSET ?
+-- expect:   [18, A%, 1, TW, JP, 2, 10, 20]
+-- expect: SELECT "name", count("o"."id") AS "orders" FROM "users" LEFT JOIN "orders" AS "o" ON ("o"."user_id" = "users"."id") WHERE ((("age" >= $1) AND (("name" LIKE $2) OR ("vip" = $3))) AND ("country" IN ($4, $5))) GROUP BY "users"."id" HAVING (count("o"."id") > $6) ORDER BY "orders" DESC LIMIT $7 OFFSET $8
+-- expect:   [18, A%, 1, TW, JP, 2, 10, 20]
+-- expect: SELECT `name`, count(`o`.`id`) AS `orders` FROM `users` LEFT JOIN `orders` AS `o` ON (`o`.`user_id` = `users`.`id`) WHERE (((`age` >= ?) AND ((`name` LIKE ?) OR (`vip` = ?))) AND (`country` IN (?, ?))) GROUP BY `users`.`id` HAVING (count(`o`.`id`) > ?) ORDER BY `orders` DESC LIMIT ? OFFSET ?
+-- expect:   [18, A%, 1, TW, JP, 2, 10, 20]
+-- expect: SELECT * FROM "t" LIMIT -1 OFFSET ?
+-- expect:   [5]
+-- expect: SELECT * FROM "t" OFFSET $1
+-- expect:   [5]
+-- expect: SELECT * FROM `t` LIMIT 18446744073709551615 OFFSET ?
+-- expect:   [5]
+-- expect: SELECT DISTINCT ("a" || ?), (("b" * ?) + ?) FROM "t"
+-- expect:   [!, 2, -1]
+-- expect: SELECT DISTINCT ("a" || $1), (("b" * $2) + $3) FROM "t"
+-- expect:   [!, 2, -1]
+-- expect: SELECT DISTINCT CONCAT(`a`, ?), ((`b` * ?) + ?) FROM `t`
+-- expect:   [!, 2, -1]
+-- expect: SELECT * FROM "t" WHERE (("a" IS NULL) AND ((1 = 1) AND ("c" BETWEEN ? AND ?)))
+-- expect:   [1, 9]
+-- expect: SELECT * FROM "t" WHERE (("a" IS NULL) AND ((1 = 1) AND ("c" BETWEEN $1 AND $2)))
+-- expect:   [1, 9]
+-- expect: SELECT * FROM `t` WHERE ((`a` IS NULL) AND ((1 = 1) AND (`c` BETWEEN ? AND ?)))
+-- expect:   [1, 9]
+-- expect: SELECT * FROM "t" WHERE (a ? b)
+-- expect:   [it's]
+-- expect: SELECT * FROM "t" WHERE (a $1 b)
+-- expect:   [it's]
+-- expect: SELECT * FROM `t` WHERE (a ? b)
+-- expect:   [it's]
+-- expect: SELECT "x`y" FROM "we""ird"
+-- expect: SELECT "x`y" FROM "we""ird"
+-- expect: SELECT `x``y` FROM `we"ird`
+-- expect: INSERT OR IGNORE INTO "users" ("name", "age") VALUES (?, ?)
+-- expect:   [Ann, 30]
+-- expect: INSERT INTO "users" ("name", "age") VALUES ($1, $2) ON CONFLICT DO NOTHING
+-- expect:   [Ann, 30]
+-- expect: INSERT IGNORE INTO `users` (`name`, `age`) VALUES (?, ?)
+-- expect:   [Ann, 30]
+-- expect: INSERT INTO "users" ("id", "name") VALUES (?, ?) ON CONFLICT ("id") DO UPDATE SET "name" = excluded."name" RETURNING "id"
+-- expect:   [1, Ann]
+-- expect: INSERT INTO "users" ("id", "name") VALUES ($1, $2) ON CONFLICT ("id") DO UPDATE SET "name" = excluded."name" RETURNING "id"
+-- expect:   [1, Ann]
+-- expect: INSERT INTO `users` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`) RETURNING `id`
+-- expect:   [1, Ann]
+-- expect: INSERT INTO "p" ("x", "y") VALUES (?, ?), (?, ?)
+-- expect:   [1, 2, 3, 4]
+-- expect: INSERT INTO "p" ("x", "y") VALUES ($1, $2), ($3, $4)
+-- expect:   [1, 2, 3, 4]
+-- expect: INSERT INTO `p` (`x`, `y`) VALUES (?, ?), (?, ?)
+-- expect:   [1, 2, 3, 4]
+-- expect: UPDATE "users" SET "age" = ("age" + ?), "seen" = ? WHERE ("id" = ?)
+-- expect:   [1, 0, 7]
+-- expect: UPDATE "users" SET "age" = ("age" + $1), "seen" = $2 WHERE ("id" = $3)
+-- expect:   [1, 0, 7]
+-- expect: UPDATE `users` SET `age` = (`age` + ?), `seen` = ? WHERE (`id` = ?)
+-- expect:   [1, 0, 7]
+-- expect: DELETE FROM "users" WHERE ("age" < ?)
+-- expect:   [0]
+-- expect: DELETE FROM "users" WHERE ("age" < $1)
+-- expect:   [0]
+-- expect: DELETE FROM `users` WHERE (`age` < ?)
+-- expect:   [0]
+-- expect: DELETE FROM "users"
+-- expect: DELETE FROM "users"
+-- expect: DELETE FROM `users`
+-- expect: CREATE TABLE IF NOT EXISTS "users" ("id" INTEGER PRIMARY KEY, "name" TEXT NOT NULL UNIQUE, "score" REAL DEFAULT 0.5, "pic" BLOB DEFAULT X'01ff', "vip" INTEGER DEFAULT 0, "team" INTEGER REFERENCES "teams" ("id") ON DELETE CASCADE, "note" TEXT DEFAULT 'it''s')
+-- expect: CREATE TABLE IF NOT EXISTS "users" ("id" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "name" TEXT NOT NULL UNIQUE, "score" DOUBLE PRECISION DEFAULT 0.5, "pic" BYTEA DEFAULT '\x01ff'::bytea, "vip" SMALLINT DEFAULT 0, "team" BIGINT REFERENCES "teams" ("id") ON DELETE CASCADE, "note" TEXT DEFAULT 'it''s')
+-- expect: CREATE TABLE IF NOT EXISTS `users` (`id` BIGINT AUTO_INCREMENT PRIMARY KEY, `name` VARCHAR(255) NOT NULL UNIQUE, `score` DOUBLE DEFAULT 0.5, `pic` LONGBLOB DEFAULT X'01ff', `vip` TINYINT DEFAULT 0, `team` BIGINT REFERENCES `teams` (`id`) ON DELETE CASCADE, `note` TEXT DEFAULT 'it''s')
+-- expect: CREATE UNIQUE INDEX IF NOT EXISTS "users_name" ON "users" ("name")
+-- expect: CREATE INDEX `users_name` ON `users` (`name`)

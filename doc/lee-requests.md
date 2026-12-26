@@ -9,6 +9,8 @@ workaround 處理，Lee 改好後再移除。
 | 2 | `lee.toml` 的 `[ffi] run` 列出的 `.c` 檔，`lee run`／`lee test` 以 `cc -shared -fPIC -O2` 編譯，**不能加連結參數**。在 macOS 上，呼叫外部函式庫（例如 `sqlite3_open_v2`）的 `.c` 檔因此連結失敗（undefined symbols）。希望 `run` 裡以 `-` 開頭的項目（`-lsqlite3`、`-L…`、`-framework X`）傳給編譯 `.c` 的 `cc`，或另設 `run_flags = ["-lsqlite3"]` | 不再需要：`[ffi] run = ["native/leedb.c", "-lsqlite3", …]`；`native/leedb_run.c`（dlopen 版本）已刪除 | 已解決（Lee 2.13.0；leedb 0.3.0 改用） |
 | 3 | （低優先）支援 Lean 的 `«…»` 名稱，讓關鍵字也能當名稱：`def «open» …` 目前報 `expected a name, found 'open'`。leedb 的 API 需要 `Sqlite.open` | 不再需要：`namespace Sqlite` 裡直接 `def «open»` | 已解決（Lee 2.13.0；leedb 0.3.0 改用） |
 | 4 | 套件的 `[ffi]` 能分模組或設為選用。leedb 有兩個模組：`Sqlite`（C shim，只需系統的 libsqlite3）與 `Search`（tantivy，需先以 cargo 建置 Rust 靜態函式庫）。`[ffi]` 對整個套件生效，所以只用 `Sqlite` 的程式也要先 `sh native/build.sh`：`lee run` 會因 `cannot load 'native/lib/libleefts.so'` 失敗，`lee build` 會因找不到 `native/lib/libleefts.a` 失敗。希望例如 `[ffi.Search]`（只有 import 了 `Search` 的程式才帶入）、或 `optional = true`（檔案不存在就略過，等到真的呼叫該 C 函式才報錯） | 不再需要：`[ffi]` 設 `optional = true`；未跑 `sh native/build.sh` 時 `examples/Books.lee` 照樣可 `lee run`／`lee build` | 已解決（Lee 2.13.0；leedb 0.3.0 改用） |
+| 5 | `|>.` 後面接關鍵字名稱的方法（例如 `where`）無法解析：`q |>.where c` 報 `expected a name, found 'where'`，但 `(q).where c` 可以。查詢建構器（`Sql.Select.where`）最自然的寫法因此不能用 | 方法主名稱改成 `filter`，另外定義 `«where»` 給 `(q).where c` 用 | 待 Lee |
+| 6 | `lee run FILE -- ARGS` 把 `--` 本身也傳給 `main`：`def main (args : List String)` 收到 `["--", "a", "b"]`；`lee run FILE a b` 與 `lee build` 的程式收到 `["a", "b"]`。SKILL.md 寫的是 `lee run -- ARGS` | `examples/Shop.lee` 先丟掉開頭的 `--`；註解改用 `lee run FILE ARGS` | 待 Lee |
 
 ## 最小重現
 
@@ -71,3 +73,21 @@ lee build examples/Books.lee   # clang: error: no such file or directory: 'nativ
 ```
 
 `examples/Books.lee` 只 `import Sqlite`，沒有用到 `Search` 的任何 C 函式。
+
+### 5. `|>.where`
+
+```lean
+structure Q where
+  n : Nat
+def Q.«where» (q : Q) (k : Nat) : Q := ⟨q.n + k⟩
+def a : Q := (Q.mk 1).where 2      -- ok
+def b : Q := Q.mk 1 |>.where 2     -- error: expected a name, found `where`
+```
+
+### 6. `lee run FILE -- ARGS`
+
+```lean
+def main (args : List String) : IO Unit := IO.println (toString args)
+```
+
+`lee run args.lee -- a b` 印出 `[--, a, b]`；`lee run args.lee a b` 與 `lee build -o x args.lee && ./x a b` 印出 `[a, b]`。

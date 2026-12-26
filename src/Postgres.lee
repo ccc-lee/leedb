@@ -1,0 +1,138 @@
+/-!
+PostgreSQL connections for Lee, through a thin C shim (`native/leepg.c`)
+over libpq. libpq is loaded when the first connection is made, so it is
+needed only by programs that connect (macOS: `brew install libpq`; Debian/
+Ubuntu: `apt install libpq5`; or set `LEEDB_LIBPQ` to the library's path).
+`import Postgres` inside this package, `import leedb.Postgres` from a
+project that depends on leedb.
+
+```
+let c ← IO.ofExcept (← Postgres.connect "postgresql://user:pw@localhost/app")
+let r ← IO.ofExcept (← c.query "SELECT id, name FROM users WHERE id > $1" [.int 0])
+c.close
+```
+
+Parameters are `$1`, `$2`, … Values use `Sqlite.Value` (`Sql.Value`):
+bool and integer columns come back as `.int`, `real`/`double precision`/
+`numeric` as `.real`, `bytea` as `.blob`, NULL as `.null`, everything else
+(dates, json, uuid, …) as `.text`. `Postgres.Conn.toSql` makes it a
+`Sql.Conn` for the query builder.
+-/
+
+import Sql
+
+namespace Postgres
+
+namespace C
+
+@[extern_c "leepg_error"] opaque error : IO String
+@[extern_c "leepg_connect"] opaque connect (conninfo : String) : IO Ptr
+@[extern_c "leepg_close"] opaque close (c : Ptr) : IO Unit
+@[extern_c "leepg_params_new"] opaque paramsNew : IO Ptr
+@[extern_c "leepg_param_null"] opaque paramNull (ps : Ptr) : IO Unit
+@[extern_c "leepg_param_int"] opaque paramInt (ps : Ptr) (v : UInt64) : IO Unit
+@[extern_c "leepg_param_real"] opaque paramReal (ps : Ptr) (bits : UInt64) : IO Unit
+@[extern_c "leepg_param_text"] opaque paramText (ps : Ptr) (s : String) : IO Unit
+@[extern_c "leepg_param_blob"] opaque paramBlob (ps : Ptr) (b : Array UInt8) : IO Unit
+@[extern_c "leepg_exec"] opaque exec (c : Ptr) (sql : String) (ps : Ptr) : IO Ptr
+@[extern_c "leepg_exec_script"] opaque execScript (c : Ptr) (sql : String) : IO Bool
+@[extern_c "leepg_nrows"] opaque nrows (r : Ptr) : IO UInt64
+@[extern_c "leepg_ncols"] opaque ncols (r : Ptr) : IO UInt64
+@[extern_c "leepg_fname"] opaque fname (r : Ptr) (c : UInt64) : IO String
+@[extern_c "leepg_changes"] opaque changes (r : Ptr) : IO UInt64
+@[extern_c "leepg_clear"] opaque clear (r : Ptr) : IO Unit
+@[extern_c "leepg_kind"] opaque kind (r : Ptr) (i j : UInt64) : IO UInt64
+@[extern_c "leepg_get_int"] opaque getInt (r : Ptr) (i j : UInt64) : IO UInt64
+@[extern_c "leepg_get_real"] opaque getReal (r : Ptr) (i j : UInt64) : IO UInt64
+@[extern_c "leepg_get_text"] opaque getText (r : Ptr) (i j : UInt64) : IO String
+@[extern_c "leepg_get_blob"] opaque getBlob (r : Ptr) (i j : UInt64) : IO (Array UInt8)
+
+end C
+
+/-- An open PostgreSQL connection. -/
+structure Conn where
+  h : Ptr
+
+instance : Inhabited Conn := ⟨⟨Ptr.null⟩⟩
+
+def pgError (msg : String) : IO.Error := ⟨.other, "", "", msg⟩
+
+def lastError {α : Type} : IO (Except IO.Error α) := do
+  return .error (pgError (← C.error))
+
+/-- Connects with a libpq connection string: `"host=localhost dbname=app
+user=me"` or a URI `"postgresql://me:pw@localhost:5432/app"`. -/
+def connect (conninfo : String) : IO (Except IO.Error Conn) := do
+  let h ← C.connect conninfo
+  if h.isNull then lastError else return .ok ⟨h⟩
+
+def Conn.close (c : Conn) : IO Unit := C.close c.h
+
+def addOne (ps : Ptr) : Sql.Value → IO Unit
+  | .null => C.paramNull ps
+  | .int i => C.paramInt ps (Sqlite.encodeInt i)
+  | .real x => C.paramReal ps (UInt64.ofNat x.toBits)
+  | .text s => C.paramText ps s
+  | .blob b => C.paramBlob ps b
+
+def addParams (ps : Ptr) : List Sql.Value → IO Unit
+  | [] => pure ()
+  | v :: vs => do
+    addOne ps v
+    addParams ps vs
+
+/-- Runs one statement; the raw result (cleared by the caller). -/
+def execRaw (c : Conn) (sql : String) (params : List Sql.Value) : IO (Except IO.Error Ptr) := do
+  let ps ← C.paramsNew
+  addParams ps params
+  let r ← C.exec c.h sql ps
+  if r.isNull then lastError else return .ok r
+
+def value (r : Ptr) (i j : UInt64) : IO Sql.Value := do
+  let k := (← C.kind r i j).toNat
+  if k == 1 then return .int (Sqlite.decodeInt (← C.getInt r i j))
+  else if k == 2 then return .real (Float.ofBits (← C.getReal r i j).toNat)
+  else if k == 3 then return .text (← C.getText r i j)
+  else if k == 4 then return .blob (← C.getBlob r i j)
+  else return .null
+
+/-- Runs one statement with `$n` parameters: its columns and rows. -/
+def Conn.query (c : Conn) (sql : String) (params : List Sql.Value) : IO (Except IO.Error Sql.Result) := do
+  match ← execRaw c sql params with
+  | .error e => return .error e
+  | .ok r =>
+    let n := (← C.ncols r).toNat
+    let m := (← C.nrows r).toNat
+    let mut cols : Array String := #[]
+    for j in List.range n do
+      cols := cols.push (← C.fname r (UInt64.ofNat j))
+    let mut rows : Array (Array Sql.Value) := #[]
+    for i in List.range m do
+      let mut row : Array Sql.Value := #[]
+      for j in List.range n do
+        row := row.push (← value r (UInt64.ofNat i) (UInt64.ofNat j))
+      rows := rows.push row
+    C.clear r
+    return .ok ⟨cols, rows⟩
+
+/-- Runs one statement with `$n` parameters: the number of rows it changed. -/
+def Conn.run (c : Conn) (sql : String) (params : List Sql.Value) : IO (Except IO.Error Nat) := do
+  match ← execRaw c sql params with
+  | .error e => return .error e
+  | .ok r =>
+    let n := (← C.changes r).toNat
+    C.clear r
+    return .ok n
+
+/-- Runs a script of statements without parameters. -/
+def Conn.exec (c : Conn) (sql : String) : IO (Except IO.Error Unit) := do
+  if (← C.execScript c.h sql) then return .ok () else lastError
+
+/-- The connection for the query builder. -/
+def Conn.toSql (c : Conn) : Sql.Conn := ⟨.postgres, c.query, c.run, c.exec, c.close⟩
+
+/-- Connects and gives a `Sql.Conn`. -/
+def open_ (conninfo : String) : IO (Except IO.Error Sql.Conn) := do
+  return (← connect conninfo).map Conn.toSql
+
+end Postgres

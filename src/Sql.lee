@@ -1,0 +1,786 @@
+/-!
+A query builder and light object-relational mapping over any database
+backend. Queries are assembled with a chained API instead of SQL text, then
+rendered for the connection's dialect (SQLite, PostgreSQL, MySQL) and run
+through a `Sql.Conn`. `import Sql` inside this package, `import leedb.Sql`
+from a project that depends on leedb; `Database.connect` (module `Database`)
+opens a `Conn` from a URL.
+
+```
+open Sql in
+let q := Sql.from "users"
+  |>.select [col "name", col "age"]
+  |>.filter (col "age" >=. 18 &&. col "name" ~. str "A%")
+  |>.orderByDesc (col "age")
+  |>.limit 10
+let rows ← IO.ofExcept (← conn.fetchRows q)
+```
+
+Every value becomes a parameter (`?` for SQLite and MySQL, `$1`, `$2`, …
+for PostgreSQL), never SQL text, so nothing needs escaping; table and column
+names are quoted as identifiers. `q.toSql dialect` shows the SQL and its
+parameters. `where` is a Lee keyword after `|>.`, so the condition method is
+`filter` (`(q).where c` works too).
+
+Mapping: give a structure `FromRow` (read it from a `Row`) and `ToRow` (its
+column values) instances, then `conn.fetchAs`, `conn.insertRow`,
+`conn.updateRow`.
+-/
+
+import Sqlite
+import Std.Int
+
+namespace Sql
+
+/-- A value: SQLite's storage classes, used by every backend. -/
+abbrev Value := Sqlite.Value
+/-- Column names and rows of a query. -/
+abbrev Result := Sqlite.Result
+
+/-- The SQL dialect a query is rendered in. -/
+inductive Dialect where
+  | sqlite
+  | postgres
+  | mysql
+  deriving BEq, Repr, Inhabited
+
+/-! ## Expressions -/
+
+/-- An SQL expression. Build it with `col`, `int`, `str`, … and the
+operators below rather than with the constructors. -/
+inductive Expr where
+  | col (name : String)
+  | val (v : Value)
+  | bin (op : String) (a b : Expr)
+  | pre (op : String) (a : Expr)
+  | post (a : Expr) (op : String)
+  | fn (name : String) (args : List Expr)
+  | inList (a : Expr) (xs : List Expr) (yes : Bool)
+  | between (a lo hi : Expr)
+  | alias (a : Expr) (name : String)
+  | raw (sql : String) (ps : List Value)
+  | star
+  deriving Inhabited, Repr
+
+/-- A column: `col "age"`, `col "users.age"` (quoted per part), `col "u.*"`. -/
+def col (name : String) : Expr := .col name
+/-- Every column (`*`). -/
+def star : Expr := .star
+/-- An integer parameter. -/
+def int (i : Int) : Expr := .val (.int i)
+/-- A real parameter. -/
+def real (x : Float) : Expr := .val (.real x)
+/-- A text parameter. -/
+def str (s : String) : Expr := .val (.text s)
+/-- A blob parameter. -/
+def blob (b : Array UInt8) : Expr := .val (.blob b)
+/-- NULL. -/
+def null : Expr := .val .null
+/-- Any value as a parameter. -/
+def val (v : Value) : Expr := .val v
+/-- A boolean as 1 or 0 (portable across SQLite, PostgreSQL integers, MySQL). -/
+def bool (b : Bool) : Expr := .val (.int (if b then 1 else 0))
+/-- SQL text of your own with `?` parameters `ps` (a way out for what the
+builder lacks; `?` becomes `$n` for PostgreSQL). -/
+def raw (sql : String) (ps : List Value) : Expr := .raw sql ps
+
+instance {n : Nat} : OfNat Expr n := ⟨.val (.int (Int.ofNat n))⟩
+instance : Neg Expr := ⟨fun a => match a with
+  | .val (.int i) => .val (.int (-i))
+  | a => .pre "-" a⟩
+
+def eq (a b : Expr) : Expr := .bin "=" a b
+def ne (a b : Expr) : Expr := .bin "<>" a b
+def lt (a b : Expr) : Expr := .bin "<" a b
+def le (a b : Expr) : Expr := .bin "<=" a b
+def gt (a b : Expr) : Expr := .bin ">" a b
+def ge (a b : Expr) : Expr := .bin ">=" a b
+def and (a b : Expr) : Expr := .bin "AND" a b
+def or (a b : Expr) : Expr := .bin "OR" a b
+def not (a : Expr) : Expr := .pre "NOT " a
+def add (a b : Expr) : Expr := .bin "+" a b
+def sub (a b : Expr) : Expr := .bin "-" a b
+def mul (a b : Expr) : Expr := .bin "*" a b
+def div (a b : Expr) : Expr := .bin "/" a b
+/-- String concatenation (`||`; `CONCAT(…)` in MySQL). -/
+def concat (a b : Expr) : Expr := .bin "||" a b
+/-- `a LIKE pattern` (`%` any text, `_` one character). Case-insensitive for
+ASCII in SQLite and MySQL, case-sensitive in PostgreSQL. -/
+def like (a pattern : Expr) : Expr := .bin "LIKE" a pattern
+def isNull (a : Expr) : Expr := .post a " IS NULL"
+def isNotNull (a : Expr) : Expr := .post a " IS NOT NULL"
+/-- `a IN (x, y, …)`; an empty list is never true. -/
+def isIn (a : Expr) (xs : List Expr) : Expr := .inList a xs true
+def notIn (a : Expr) (xs : List Expr) : Expr := .inList a xs false
+def between (a lo hi : Expr) : Expr := .between a lo hi
+/-- `a AS name`, for result columns. -/
+def Expr.as (a : Expr) (name : String) : Expr := .alias a name
+
+/-- Any SQL function: `fn "substr" [col "name", 1, 3]`. -/
+def fn (name : String) (args : List Expr) : Expr := .fn name args
+def count (a : Expr) : Expr := .fn "count" [a]
+/-- `count(*)`. -/
+def countAll : Expr := .fn "count" [.star]
+def sum (a : Expr) : Expr := .fn "sum" [a]
+def avg (a : Expr) : Expr := .fn "avg" [a]
+def min (a : Expr) : Expr := .fn "min" [a]
+def max (a : Expr) : Expr := .fn "max" [a]
+def lower (a : Expr) : Expr := .fn "lower" [a]
+def upper (a : Expr) : Expr := .fn "upper" [a]
+def length (a : Expr) : Expr := .fn "length" [a]
+def coalesce (xs : List Expr) : Expr := .fn "coalesce" xs
+
+-- Operators: SQL's precedence (arithmetic, then comparison, then AND, OR).
+infix:50 " =. " => eq
+infix:50 " <>. " => ne
+infix:50 " <. " => lt
+infix:50 " <=. " => le
+infix:50 " >. " => gt
+infix:50 " >=. " => ge
+infix:50 " ~. " => like
+infixr:35 " &&. " => and
+infixr:30 " ||. " => or
+infixl:65 " +. " => add
+infixl:65 " -. " => sub
+infixl:70 " *. " => mul
+infixl:70 " /. " => div
+infixl:65 " ++. " => concat
+
+/-- Every condition of the list (true for none). -/
+def allOf : List Expr → Expr
+  | [] => .raw "1 = 1" []
+  | [e] => e
+  | e :: es => e &&. allOf es
+
+/-- Some condition of the list (false for none). -/
+def anyOf : List Expr → Expr
+  | [] => .raw "1 = 0" []
+  | [e] => e
+  | e :: es => e ||. anyOf es
+
+/-! ## Rendering -/
+
+/-- An identifier, quoted for the dialect (`"users"."id"`, MySQL
+`` `users`.`id` ``); `*` stays as it is. -/
+def quoteIdent (d : Dialect) (name : String) : String :=
+  let q := if d == .mysql then "`" else "\""
+  ".".intercalate ((name.splitOn ".").map fun part =>
+    if part == "*" then "*" else q ++ part.replace q (q ++ q) ++ q)
+
+/-- SQL text with `?` placeholders and its parameters, in order. -/
+abbrev Frag := String × List Value
+
+def Frag.join (sep : String) (fs : List Frag) : Frag :=
+  (sep.intercalate (fs.map (·.1)), (fs.map (·.2)).flatten)
+
+partial def Expr.render (d : Dialect) : Expr → Frag
+  | .col n => (quoteIdent d n, [])
+  | .val v => ("?", [v])
+  | .bin op a b =>
+    let (x, p) := a.render d
+    let (y, q) := b.render d
+    if op == "||" && d == .mysql then ("CONCAT(" ++ x ++ ", " ++ y ++ ")", p ++ q)
+    else ("(" ++ x ++ " " ++ op ++ " " ++ y ++ ")", p ++ q)
+  | .pre op a =>
+    let (x, p) := a.render d
+    ("(" ++ op ++ x ++ ")", p)
+  | .post a op =>
+    let (x, p) := a.render d
+    ("(" ++ x ++ op ++ ")", p)
+  | .fn name args =>
+    let (xs, p) := Frag.join ", " (args.map (Expr.render d))
+    (name ++ "(" ++ xs ++ ")", p)
+  | .inList a xs yes =>
+    if xs.isEmpty then (if yes then "(1 = 0)" else "(1 = 1)", [])
+    else
+      let (x, p) := a.render d
+      let (ys, q) := Frag.join ", " (xs.map (Expr.render d))
+      ("(" ++ x ++ (if yes then " IN (" else " NOT IN (") ++ ys ++ "))", p ++ q)
+  | .between a lo hi =>
+    let (x, p) := a.render d
+    let (y, q) := lo.render d
+    let (z, r) := hi.render d
+    ("(" ++ x ++ " BETWEEN " ++ y ++ " AND " ++ z ++ ")", p ++ q ++ r)
+  | .alias a name =>
+    let (x, p) := a.render d
+    (x ++ " AS " ++ quoteIdent d name, p)
+  | .raw s ps => ("(" ++ s ++ ")", ps)
+  | .star => ("*", [])
+
+/-- `?` placeholders numbered for PostgreSQL (`$1`, `$2`, …), outside quoted
+text and identifiers; other dialects keep `?`. -/
+def numberParams (d : Dialect) (sql : String) : String := Id.run do
+  if d != .postgres then return sql
+  let mut out : List Char := []
+  let mut quote : Option Char := none
+  let mut k := 0
+  for c in sql.data do
+    match quote with
+    | some q =>
+      out := c :: out
+      if c == q then quote := none
+    | none =>
+      if c == '?' then
+        k := k + 1
+        out := (toString k).data.reverse ++ ['$'].reverse ++ out
+      else
+        out := c :: out
+        if c == '\'' || c == '"' then quote := some c
+  return String.mk out.reverse
+
+/-- A value as an SQL literal, for DDL (`DEFAULT`), where parameters are not
+allowed. -/
+def literal (d : Dialect) : Value → String
+  | .null => "NULL"
+  | .int i => toString i
+  | .real x => toString x
+  | .text s =>
+    let s := s.replace "'" "''"
+    "'" ++ (if d == .mysql then s.replace "\\" "\\\\" else s) ++ "'"
+  | .blob b =>
+    let hex := String.join (b.toList.map fun (x : UInt8) =>
+      let n := x.toNat
+      String.mk [Nat.digitChar (n / 16), Nat.digitChar (n % 16)])
+    if d == .postgres then "'\\x" ++ hex ++ "'::bytea" else "X'" ++ hex ++ "'"
+
+/-- Anything that renders to SQL for a dialect. -/
+class ToSql (α : Type) where
+  render : Dialect → α → Frag
+
+/-- The SQL text (placeholders as the dialect writes them) and parameters. -/
+def toSql {α : Type} [ToSql α] (d : Dialect) (q : α) : Frag :=
+  let (s, ps) := ToSql.render d q
+  (numberParams d s, ps)
+
+/-! ## SELECT -/
+
+inductive JoinKind where
+  | inner
+  | left
+  | cross
+  deriving BEq, Inhabited, Repr
+
+structure Join where
+  kind : JoinKind
+  table : String
+  as_ : String
+  on : Expr
+  deriving Inhabited
+
+/-- A SELECT query being built. -/
+structure Select where
+  table : String
+  as_ : String
+  cols : List Expr
+  isDistinct : Bool
+  joins : List Join
+  conds : List Expr
+  groups : List Expr
+  havings : List Expr
+  orders : List (Expr × Bool)
+  limitN : Option Nat
+  offsetN : Option Nat
+  deriving Inhabited
+
+/-- `SELECT * FROM table`, to refine with the methods below. -/
+def «from» (table : String) : Select := ⟨table, "", [], false, [], [], [], [], [], none, none⟩
+
+/-- `SELECT * FROM table AS name`. -/
+def fromAs (table name : String) : Select := { «from» table with as_ := name }
+
+namespace Select
+
+/-- The result columns (default `*`); repeated calls add columns. -/
+def select (q : Select) (cols : List Expr) : Select := { q with cols := q.cols ++ cols }
+def distinct (q : Select) : Select := { q with isDistinct := true }
+/-- Adds a condition; several are joined with AND. -/
+def filter (q : Select) (c : Expr) : Select := { q with conds := q.conds ++ [c] }
+/-- `filter` (`|>.where` does not parse: write `(q).where c` or `filter`). -/
+def «where» (q : Select) (c : Expr) : Select := q.filter c
+def join (q : Select) (table : String) (on : Expr) : Select :=
+  { q with joins := q.joins ++ [⟨.inner, table, "", on⟩] }
+def joinAs (q : Select) (table name : String) (on : Expr) : Select :=
+  { q with joins := q.joins ++ [⟨.inner, table, name, on⟩] }
+def leftJoin (q : Select) (table : String) (on : Expr) : Select :=
+  { q with joins := q.joins ++ [⟨.left, table, "", on⟩] }
+def leftJoinAs (q : Select) (table name : String) (on : Expr) : Select :=
+  { q with joins := q.joins ++ [⟨.left, table, name, on⟩] }
+def crossJoin (q : Select) (table : String) : Select :=
+  { q with joins := q.joins ++ [⟨.cross, table, "", .raw "1 = 1" []⟩] }
+def groupBy (q : Select) (es : List Expr) : Select := { q with groups := q.groups ++ es }
+/-- A condition on groups; several are joined with AND. -/
+def having (q : Select) (c : Expr) : Select := { q with havings := q.havings ++ [c] }
+def orderBy (q : Select) (e : Expr) : Select := { q with orders := q.orders ++ [(e, false)] }
+def orderByDesc (q : Select) (e : Expr) : Select := { q with orders := q.orders ++ [(e, true)] }
+def limit (q : Select) (n : Nat) : Select := { q with limitN := some n }
+def offset (q : Select) (n : Nat) : Select := { q with offsetN := some n }
+/-- Page `k` (from 0) of `size` rows: LIMIT and OFFSET. -/
+def page (q : Select) (k size : Nat) : Select := { q with limitN := some size, offsetN := some (k * size) }
+
+def tableRef (d : Dialect) (t a : String) : String :=
+  quoteIdent d t ++ (if a == "" then "" else " AS " ++ quoteIdent d a)
+
+def build (d : Dialect) (q : Select) : Frag := Id.run do
+  let mut parts : List Frag := []
+  let (cs, cp) := if q.cols.isEmpty then ("*", []) else Frag.join ", " (q.cols.map (Expr.render d))
+  parts := parts ++ [("SELECT " ++ (if q.isDistinct then "DISTINCT " else "") ++ cs, cp)]
+  parts := parts ++ [("FROM " ++ tableRef d q.table q.as_, [])]
+  for j in q.joins do
+    match j.kind with
+    | .cross => parts := parts ++ [("CROSS JOIN " ++ tableRef d j.table j.as_, [])]
+    | k =>
+      let (o, op) := Expr.render d j.on
+      let kw := if k == .left then "LEFT JOIN " else "JOIN "
+      parts := parts ++ [(kw ++ tableRef d j.table j.as_ ++ " ON " ++ o, op)]
+  unless q.conds.isEmpty do
+    let (w, wp) := Expr.render d (allOf q.conds)
+    parts := parts ++ [("WHERE " ++ w, wp)]
+  unless q.groups.isEmpty do
+    let (g, gp) := Frag.join ", " (q.groups.map (Expr.render d))
+    parts := parts ++ [("GROUP BY " ++ g, gp)]
+  unless q.havings.isEmpty do
+    let (h, hp) := Expr.render d (allOf q.havings)
+    parts := parts ++ [("HAVING " ++ h, hp)]
+  unless q.orders.isEmpty do
+    let os := q.orders.map fun (e, desc) =>
+      let (x, p) := Expr.render d e
+      (x ++ (if desc then " DESC" else ""), p)
+    let (o, op) := Frag.join ", " os
+    parts := parts ++ [("ORDER BY " ++ o, op)]
+  let n := fun (k : Nat) => Sqlite.Value.int (Int.ofNat k)
+  match q.limitN, q.offsetN with
+  | some l, some k => parts := parts ++ [("LIMIT ? OFFSET ?", [n l, n k])]
+  | some l, none => parts := parts ++ [("LIMIT ?", [n l])]
+  | none, some k =>
+    match d with
+    | .sqlite => parts := parts ++ [("LIMIT -1 OFFSET ?", [n k])]
+    | .postgres => parts := parts ++ [("OFFSET ?", [n k])]
+    | .mysql => parts := parts ++ [("LIMIT 18446744073709551615 OFFSET ?", [n k])]
+  | none, none => pure ()
+  return Frag.join " " parts
+
+end Select
+
+instance : ToSql Select := ⟨Select.build⟩
+
+/-- `EXISTS (subquery)` (rendered in the outer query's dialect only if both
+use the same quoting: keep subqueries to SQLite/PostgreSQL, or use `raw`). -/
+def existsIn (d : Dialect) (q : Select) : Expr := let (s, p) := Select.build d q; .raw ("EXISTS (" ++ s ++ ")") p
+/-- `a IN (subquery)`. -/
+def inQuery (d : Dialect) (a : Expr) (q : Select) : Expr :=
+  let (s, p) := Select.build d q
+  let (x, xp) := Expr.render d a
+  .raw (x ++ " IN (" ++ s ++ ")") (xp ++ p)
+
+/-! ## INSERT, UPDATE, DELETE -/
+
+/-- What an INSERT does with a row that breaks a uniqueness constraint. -/
+inductive OnConflict where
+  | fail
+  | ignore
+  | update (keys : List String)
+  deriving Inhabited
+
+/-- An INSERT being built. -/
+structure Insert where
+  table : String
+  cols : List String
+  rows : List (List Expr)
+  conflict : OnConflict
+  returningCols : List String
+  deriving Inhabited
+
+/-- `INSERT INTO table (c, …) VALUES (?, …)`. -/
+def insertInto (table : String) (values : List (String × Expr)) : Insert :=
+  ⟨table, values.map (·.1), [values.map (·.2)], .fail, []⟩
+
+/-- Several rows at once: `INSERT INTO table (cols) VALUES (…), (…)`. -/
+def insertRows (table : String) (cols : List String) (rows : List (List Expr)) : Insert :=
+  ⟨table, cols, rows, .fail, []⟩
+
+namespace Insert
+/-- Rows that break a uniqueness constraint are skipped. -/
+def orIgnore (q : Insert) : Insert := { q with conflict := .ignore }
+/-- Upsert: a row whose `keys` already exist updates the other columns
+(`ON CONFLICT (keys) DO UPDATE`; MySQL `ON DUPLICATE KEY UPDATE`). -/
+def upsert (q : Insert) (keys : List String) : Insert := { q with conflict := .update keys }
+/-- `RETURNING cols` (SQLite 3.35+, PostgreSQL): the inserted rows' columns,
+for `conn.fetchInsert`. Not in MySQL. -/
+def returning (q : Insert) (cols : List String) : Insert := { q with returningCols := cols }
+
+def build (d : Dialect) (q : Insert) : Frag :=
+  let qi := quoteIdent d
+  let cols := ", ".intercalate (q.cols.map qi)
+  let rows := q.rows.map fun r =>
+    let (s, p) := Frag.join ", " (r.map (Expr.render d))
+    ("(" ++ s ++ ")", p)
+  let (vs, ps) := Frag.join ", " rows
+  let verb := match q.conflict, d with
+    | .ignore, .sqlite => "INSERT OR IGNORE"
+    | .ignore, .mysql => "INSERT IGNORE"
+    | _, _ => "INSERT"
+  let others := fun (keys : List String) => q.cols.filter (fun c => !keys.contains c)
+  let tail := match q.conflict, d with
+    | .ignore, .postgres => " ON CONFLICT DO NOTHING"
+    | .update keys, .mysql =>
+      " ON DUPLICATE KEY UPDATE " ++ ", ".intercalate ((others keys).map fun c => qi c ++ " = VALUES(" ++ qi c ++ ")")
+    | .update keys, _ =>
+      let sets := (others keys).map fun c => qi c ++ " = excluded." ++ qi c
+      " ON CONFLICT (" ++ ", ".intercalate (keys.map qi) ++ ") DO " ++
+        (if sets.isEmpty then "NOTHING" else "UPDATE SET " ++ ", ".intercalate sets)
+    | _, _ => ""
+  let ret := if q.returningCols.isEmpty then "" else " RETURNING " ++ ", ".intercalate (q.returningCols.map qi)
+  (verb ++ " INTO " ++ qi q.table ++ " (" ++ cols ++ ") VALUES " ++ vs ++ tail ++ ret, ps)
+end Insert
+
+instance : ToSql Insert := ⟨Insert.build⟩
+
+/-- An UPDATE being built. -/
+structure Update where
+  table : String
+  sets : List (String × Expr)
+  conds : List Expr
+  deriving Inhabited
+
+/-- `UPDATE table SET c = ?, …`; without `filter`, every row. -/
+def update (table : String) (sets : List (String × Expr)) : Update := ⟨table, sets, []⟩
+
+namespace Update
+def filter (q : Update) (c : Expr) : Update := { q with conds := q.conds ++ [c] }
+def «where» (q : Update) (c : Expr) : Update := q.filter c
+def set (q : Update) (column : String) (e : Expr) : Update := { q with sets := q.sets ++ [(column, e)] }
+
+def build (d : Dialect) (q : Update) : Frag :=
+  let sets := q.sets.map fun (c, e) =>
+    let (x, p) := Expr.render d e
+    (quoteIdent d c ++ " = " ++ x, p)
+  let (s, sp) := Frag.join ", " sets
+  let head := "UPDATE " ++ quoteIdent d q.table ++ " SET " ++ s
+  if q.conds.isEmpty then (head, sp)
+  else
+    let (w, wp) := Expr.render d (allOf q.conds)
+    (head ++ " WHERE " ++ w, sp ++ wp)
+end Update
+
+instance : ToSql Update := ⟨Update.build⟩
+
+/-- A DELETE being built. -/
+structure Delete where
+  table : String
+  conds : List Expr
+  deriving Inhabited
+
+/-- `DELETE FROM table`; without `filter`, every row. -/
+def deleteFrom (table : String) : Delete := ⟨table, []⟩
+
+namespace Delete
+def filter (q : Delete) (c : Expr) : Delete := { q with conds := q.conds ++ [c] }
+def «where» (q : Delete) (c : Expr) : Delete := q.filter c
+
+def build (d : Dialect) (q : Delete) : Frag :=
+  let head := "DELETE FROM " ++ quoteIdent d q.table
+  if q.conds.isEmpty then (head, [])
+  else
+    let (w, wp) := Expr.render d (allOf q.conds)
+    (head ++ " WHERE " ++ w, wp)
+end Delete
+
+instance : ToSql Delete := ⟨Delete.build⟩
+
+/-! ## Tables (DDL) -/
+
+/-- A portable column type. -/
+inductive ColType where
+  | integer
+  | real
+  | text
+  | blob
+  | bool
+  | any
+  deriving BEq, Inhabited, Repr
+
+/-- The type's name in a dialect. -/
+def ColType.name : Dialect → ColType → String
+  | .sqlite, .integer => "INTEGER"
+  | .sqlite, .real => "REAL"
+  | .sqlite, .text => "TEXT"
+  | .sqlite, .blob => "BLOB"
+  | .sqlite, .bool => "INTEGER"
+  | .sqlite, .any => ""
+  | .postgres, .integer => "BIGINT"
+  | .postgres, .real => "DOUBLE PRECISION"
+  | .postgres, .text => "TEXT"
+  | .postgres, .blob => "BYTEA"
+  | .postgres, .bool => "SMALLINT"
+  | .postgres, .any => "TEXT"
+  | .mysql, .integer => "BIGINT"
+  | .mysql, .real => "DOUBLE"
+  | .mysql, .text => "TEXT"
+  | .mysql, .blob => "LONGBLOB"
+  | .mysql, .bool => "TINYINT"
+  | .mysql, .any => "TEXT"
+
+/-- A column constraint. -/
+inductive Constraint where
+  | primaryKey
+  | autoIncrement
+  | notNull
+  | unique
+  | default (v : Value)
+  | references (table column : String) (cascade : Bool)
+  | check (sql : String)
+  deriving Inhabited
+
+/-- A column definition. -/
+structure Column where
+  name : String
+  type : ColType
+  constraints : List Constraint
+  deriving Inhabited
+
+def Column.integer (name : String) : Column := ⟨name, .integer, []⟩
+def Column.text (name : String) : Column := ⟨name, .text, []⟩
+def Column.real (name : String) : Column := ⟨name, .real, []⟩
+def Column.blob (name : String) : Column := ⟨name, .blob, []⟩
+/-- A boolean stored as 0 or 1. -/
+def Column.bool (name : String) : Column := ⟨name, .bool, []⟩
+/-- Any value (no declared type in SQLite; TEXT elsewhere). -/
+def Column.any (name : String) : Column := ⟨name, .any, []⟩
+/-- An integer primary key that numbers new rows itself (SQLite
+`INTEGER PRIMARY KEY`, PostgreSQL identity column, MySQL `AUTO_INCREMENT`). -/
+def Column.id (name : String) : Column := ⟨name, .integer, [.autoIncrement]⟩
+
+namespace Column
+def add (c : Column) (k : Constraint) : Column := { c with constraints := c.constraints ++ [k] }
+def primaryKey (c : Column) : Column := c.add .primaryKey
+def notNull (c : Column) : Column := c.add .notNull
+def unique (c : Column) : Column := c.add .unique
+def default (c : Column) (v : Value) : Column := c.add (.default v)
+/-- `REFERENCES table (column)`. -/
+def references (c : Column) (table column : String) : Column := c.add (.references table column false)
+/-- `REFERENCES … ON DELETE CASCADE`. -/
+def referencesCascade (c : Column) (table column : String) : Column := c.add (.references table column true)
+/-- `CHECK (condition)`, as SQL text (DDL takes no parameters). -/
+def check (c : Column) (cond : String) : Column := c.add (.check cond)
+
+def constraintSql (d : Dialect) : Constraint → String
+  | .primaryKey => "PRIMARY KEY"
+  | .autoIncrement =>
+    match d with
+    | .sqlite => "PRIMARY KEY"
+    | .postgres => "GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+    | .mysql => "AUTO_INCREMENT PRIMARY KEY"
+  | .notNull => "NOT NULL"
+  | .unique => "UNIQUE"
+  | .default v => "DEFAULT " ++ literal d v
+  | .references t c cascade =>
+    "REFERENCES " ++ quoteIdent d t ++ " (" ++ quoteIdent d c ++ ")" ++ (if cascade then " ON DELETE CASCADE" else "")
+  | .check s => "CHECK (" ++ s ++ ")"
+
+def keyed (c : Column) : Bool :=
+  c.constraints.any fun k => match k with
+    | .primaryKey => true
+    | .unique => true
+    | _ => false
+
+def render (d : Dialect) (c : Column) : String :=
+  -- MySQL cannot index TEXT without a length.
+  let ty := if d == .mysql && c.type == .text && c.keyed then "VARCHAR(255)" else c.type.name d
+  " ".intercalate ([quoteIdent d c.name] ++ (if ty == "" then [] else [ty]) ++ c.constraints.map (constraintSql d))
+end Column
+
+/-- `CREATE TABLE IF NOT EXISTS table (…)` in a dialect, for `conn.exec`
+(or use `conn.createTable`). -/
+def createTable (d : Dialect) (table : String) (cols : List Column) : String :=
+  "CREATE TABLE IF NOT EXISTS " ++ quoteIdent d table ++ " (" ++ ", ".intercalate (cols.map (Column.render d)) ++ ")"
+
+/-- `DROP TABLE IF EXISTS table`. -/
+def dropTable (d : Dialect) (table : String) : String := "DROP TABLE IF EXISTS " ++ quoteIdent d table
+
+/-- `CREATE [UNIQUE] INDEX name ON table (cols)` (MySQL has no `IF NOT EXISTS`). -/
+def createIndex (d : Dialect) (name table : String) (cols : List String) (unique : Bool) : String :=
+  "CREATE " ++ (if unique then "UNIQUE " else "") ++ "INDEX " ++ (if d == .mysql then "" else "IF NOT EXISTS ") ++
+    quoteIdent d name ++ " ON " ++ quoteIdent d table ++ " (" ++ ", ".intercalate (cols.map (quoteIdent d)) ++ ")"
+
+/-! ## Rows and mapping -/
+
+/-- One row of a result, with its column names. -/
+structure Row where
+  columns : Array String
+  values : Array Value
+  deriving Inhabited
+
+def Row.index? (r : Row) (name : String) : Option Nat := r.columns.findIdx? (· == name)
+
+/-- The value of column `name`. -/
+def Row.get? (r : Row) (name : String) : Option Value :=
+  (r.index? name).bind r.values.get?
+
+def Row.int? (r : Row) (name : String) : Option Int := (r.get? name).bind Sqlite.Value.int?
+def Row.real? (r : Row) (name : String) : Option Float :=
+  match r.get? name with
+  | some (.real x) => some x
+  | some (.int i) => some (if i < 0 then -(Float.ofNat i.natAbs) else Float.ofNat i.natAbs)
+  | _ => none
+def Row.text? (r : Row) (name : String) : Option String := (r.get? name).bind Sqlite.Value.text?
+
+/-- The column read by `f`, or an error saying whether it is missing or of
+another type. -/
+def Row.field {α : Type} (r : Row) (name what : String) (f : Row → String → Option α) : Except String α :=
+  match f r name with
+  | some x => .ok x
+  | none =>
+    match r.get? name with
+    | none => .error s!"column `{name}`: missing"
+    | some v => .error s!"column `{name}`: {repr v} is not {what}"
+
+/-- For `FromRow` instances: the column's integer, or an error. -/
+def Row.int (r : Row) (name : String) : Except String Int := r.field name "an integer" Row.int?
+/-- The column's integer as a `Nat` (an error if negative). -/
+def Row.nat (r : Row) (name : String) : Except String Nat :=
+  r.field name "a natural number" fun r n => match r.int? n with
+    | some (.ofNat k) => some k
+    | _ => none
+def Row.real (r : Row) (name : String) : Except String Float := r.field name "a number" Row.real?
+def Row.text (r : Row) (name : String) : Except String String := r.field name "text" Row.text?
+/-- 0 is false, any other integer true. -/
+def Row.bool (r : Row) (name : String) : Except String Bool :=
+  (r.field name "an integer" Row.int?).map (· != 0)
+/-- `none` for NULL, else the column's value read by `f`. -/
+def Row.opt {α : Type} (r : Row) (name : String) (f : Row → String → Except String α) :
+    Except String (Option α) :=
+  match r.get? name with
+  | some .null => .ok none
+  | none => .error s!"column `{name}`: missing"
+  | some _ => (f r name).map some
+
+/-- The rows of a result. -/
+def rowsOf (r : Result) : List Row := r.rows.toList.map fun vs => Row.mk r.columns vs
+
+/-- A structure read from a row. -/
+class FromRow (α : Type) where
+  fromRow : Row → Except String α
+
+/-- A structure's column values, for INSERT and UPDATE. -/
+class ToRow (α : Type) where
+  toRow : α → List (String × Value)
+
+/-! ## Connections -/
+
+/-- An open connection to some database: what a backend provides. Make
+one with `Sql.sqlite`, `Postgres.connect` or `Database.connect`. -/
+structure Conn where
+  dialect : Dialect
+  /-- One statement with parameters: its columns and rows. -/
+  query : String → List Value → IO (Except IO.Error Result)
+  /-- One statement with parameters: the number of rows it changed. -/
+  run : String → List Value → IO (Except IO.Error Nat)
+  /-- A script of statements without parameters. -/
+  exec : String → IO (Except IO.Error Unit)
+  close : IO Unit
+
+instance : Inhabited Conn :=
+  ⟨⟨.sqlite, fun _ _ => pure (.ok default), fun _ _ => pure (.ok 0), fun _ => pure (.ok ()), pure ()⟩⟩
+
+/-- An open SQLite database as a connection. -/
+def sqlite (db : Sqlite.Db) : Conn := ⟨.sqlite, db.query, db.run, db.exec, db.close⟩
+
+def err (msg : String) : IO.Error := ⟨.other, "", "", msg⟩
+
+namespace Conn
+
+/-- Runs a SELECT: its columns and rows. -/
+def fetch (c : Conn) (q : Select) : IO (Except IO.Error Result) :=
+  let (s, ps) := toSql c.dialect q
+  c.query s ps
+
+/-- Runs a SELECT: its rows. -/
+def fetchRows (c : Conn) (q : Select) : IO (Except IO.Error (List Row)) := do
+  return (← c.fetch q).map rowsOf
+
+/-- Runs a SELECT: the first row, if any. -/
+def fetchOne (c : Conn) (q : Select) : IO (Except IO.Error (Option Row)) := do
+  return (← c.fetchRows (q.limit 1)).map List.head?
+
+/-- Runs a SELECT and gives the first column of the first row (`countAll`,
+`max …`), NULL if there is none. -/
+def fetchValue (c : Conn) (q : Select) : IO (Except IO.Error Value) := do
+  match ← c.fetch (q.limit 1) with
+  | .error e => return .error e
+  | .ok r => return .ok (((r.rows.get? 0).bind (·.get? 0)).getD .null)
+
+def mapAll {α : Type} [FromRow α] : List Row → Except String (List α)
+  | [] => .ok []
+  | r :: rs => do
+    let x ← FromRow.fromRow r
+    let xs ← mapAll rs
+    return x :: xs
+
+/-- Runs a SELECT and reads every row as an `α`. -/
+def fetchAs (c : Conn) (α : Type) [FromRow α] (q : Select) : IO (Except IO.Error (List α)) := do
+  match ← c.fetchRows q with
+  | .error e => return .error e
+  | .ok rows =>
+    match mapAll rows with
+    | .ok xs => return .ok xs
+    | .error m => return .error (err m)
+
+/-- Runs an INSERT, UPDATE or DELETE: the number of rows it changed. -/
+def execute {α : Type} [ToSql α] (c : Conn) (q : α) : IO (Except IO.Error Nat) :=
+  let (s, ps) := toSql c.dialect q
+  c.run s ps
+
+/-- Runs an INSERT with `returning`: the rows it gives back. -/
+def fetchInsert (c : Conn) (q : Insert) : IO (Except IO.Error (List Row)) := do
+  let (s, ps) := toSql c.dialect q
+  return (← c.query s ps).map rowsOf
+
+def valuesOf {α : Type} [ToRow α] (x : α) : List (String × Expr) :=
+  (ToRow.toRow x).map fun (k, v) => (k, Expr.val v)
+
+/-- Inserts a structure into `table`: the number of rows inserted (1). -/
+def insert {α : Type} [ToRow α] (c : Conn) (table : String) (x : α) : IO (Except IO.Error Nat) :=
+  c.execute (insertInto table (valuesOf x))
+
+/-- Inserts a structure into `table` and gives back the value of its key
+column `key` (numbered by the database for a `Column.id`). Uses
+`RETURNING`, so SQLite 3.35+ or PostgreSQL. -/
+def insertRow {α : Type} [ToRow α] (c : Conn) (table key : String) (x : α) : IO (Except IO.Error Int) := do
+  match ← c.fetchInsert ((insertInto table (valuesOf x)).returning [key]) with
+  | .error e => return .error e
+  | .ok rows =>
+    match rows.head? >>= (·.int? key) with
+    | some i => return .ok i
+    | none => return .error (err s!"insert into {table}: no {key} returned")
+
+/-- Updates the rows matching `cond` with a structure's values; the number changed. -/
+def updateRow {α : Type} [ToRow α] (c : Conn) (table : String) (x : α) (cond : Expr) :
+    IO (Except IO.Error Nat) :=
+  c.execute ((update table (valuesOf x)).filter cond)
+
+/-- `CREATE TABLE IF NOT EXISTS` in the connection's dialect. -/
+def createTable (c : Conn) (table : String) (cols : List Column) : IO (Except IO.Error Unit) :=
+  c.exec (Sql.createTable c.dialect table cols)
+
+def dropTable (c : Conn) (table : String) : IO (Except IO.Error Unit) :=
+  c.exec (Sql.dropTable c.dialect table)
+
+/-- Runs `body` inside a transaction: COMMIT if it returns `.ok`, else ROLLBACK. -/
+def transaction {α : Type} (c : Conn) (body : IO (Except IO.Error α)) : IO (Except IO.Error α) := do
+  match ← c.exec "BEGIN" with
+  | .error e => return .error e
+  | .ok _ =>
+    match ← body with
+    | .error e =>
+      let _ ← c.exec "ROLLBACK"
+      return .error e
+    | .ok v =>
+      match ← c.exec "COMMIT" with
+      | .error e =>
+        let _ ← c.exec "ROLLBACK"
+        return .error e
+      | .ok _ => return .ok v
+
+end Conn
+
+end Sql

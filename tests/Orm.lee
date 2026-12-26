@@ -1,0 +1,146 @@
+-- The query builder and mapping end to end, on SQLite through Database.connect.
+
+import Database
+
+open Sql
+
+structure User where
+  id : Int
+  name : String
+  age : Nat
+  score : Float
+  vip : Bool
+  note : Option String
+
+instance : FromRow User where
+  fromRow r := do
+    let id ← r.int "id"
+    let name ← r.text "name"
+    let age ← r.nat "age"
+    let score ← r.real "score"
+    let vip ← r.bool "vip"
+    let note ← r.opt "note" Row.text
+    return ⟨id, name, age, score, vip, note⟩
+
+instance : ToRow User where
+  toRow u := [("name", .text u.name), ("age", .int (Int.ofNat u.age)), ("score", .real u.score),
+              ("vip", .int (if u.vip then 1 else 0)),
+              ("note", match u.note with | some s => .text s | none => .null)]
+
+def User.show (u : User) : String :=
+  s!"{u.id} {u.name} {u.age} {u.score} {u.vip} {u.note}"
+
+def say {α : Type} (r : Except IO.Error α) : IO Unit :=
+  match r with
+  | .ok _ => IO.println "ok"
+  | .error e => IO.println s!"error: {e}"
+
+def check {α : Type} [Inhabited α] (r : IO (Except IO.Error α)) : IO α := do
+  IO.ofExcept (← r)
+
+def main : IO Unit := do
+  let c ← check (Database.connect "sqlite::memory:")
+  IO.println s!"dialect {repr c.dialect}"
+  check (c.createTable "users" [Column.id "id", (Column.text "name").notNull.unique,
+    (Column.integer "age").notNull, (Column.real "score").default (.real 0.0),
+    (Column.bool "vip").default (.int 0), Column.text "note"])
+  check (c.createTable "orders" [Column.id "id",
+    (Column.integer "user_id").notNull.referencesCascade "users" "id", (Column.real "total").notNull])
+  -- Insert structures; the database numbers them.
+  let people : List User :=
+    [⟨0, "Ann", 31, 4.5, true, some "first"⟩, ⟨0, "Bob", 17, 3.25, false, none⟩,
+     ⟨0, "Chen 陳", 45, 4.75, false, some "it's 中文"⟩, ⟨0, "Dee", 25, 2.0, true, none⟩]
+  for u in people do
+    let id ← check (c.insertRow "users" "id" u)
+    IO.println s!"inserted {u.name} as {id}"
+  for (uid, total) in [(1, 10.5), (1, 20.0), (3, 7.25), (3, 1.0), (3, 2.0), (4, 99.0)] do
+    let _ ← check (c.execute (insertInto "orders" [("user_id", int uid), ("total", real total)]))
+  -- Read them back as structures.
+  let adults ← check (c.fetchAs User (Sql.from "users" |>.filter (col "age" >=. 18) |>.orderBy (col "age")))
+  for u in adults do IO.println u.show
+  -- Joins, aggregates, HAVING, ORDER BY, LIMIT.
+  let q := Sql.from "users"
+    |>.select [col "users.name", (count (col "orders.id")).as "n", (sum (col "orders.total")).as "spent"]
+    |>.leftJoin "orders" (col "orders.user_id" =. col "users.id")
+    |>.groupBy [col "users.id"]
+    |>.having (count (col "orders.id") >=. 1)
+    |>.orderByDesc (col "spent")
+  let rows ← check (c.fetchRows q)
+  for r in rows do
+    IO.println s!"{(r.text? "name").getD "?"} {r.int? "n"} {r.real? "spent"}"
+  IO.println s!"count {← check (c.fetchValue (Sql.from "users" |>.select [countAll]))}"
+  IO.println s!"max age {← check (c.fetchValue (Sql.from "users" |>.select [max (col "age")]))}"
+  IO.println s!"like {(← check (c.fetchRows (Sql.from "users" |>.filter (col "name" ~. str "%陳%")))).length}"
+  IO.println s!"in {(← check (c.fetchRows (Sql.from "users" |>.filter (isIn (col "name") [str "Ann", str "Dee"])))).length}"
+  match ← c.fetchOne (Sql.from "users" |>.filter (col "note" =. str "it's 中文")) with
+  | .ok (some r) => IO.println s!"one {r.text? "name"}"
+  | _ => IO.println "unexpected"
+  match ← c.fetchOne (Sql.from "users" |>.filter (col "id" =. 99)) with
+  | .ok none => IO.println "none"
+  | _ => IO.println "unexpected"
+  let page ← check (c.fetchRows (Sql.from "users" |>.select [col "name"] |>.orderBy (col "id") |>.page 1 2))
+  IO.println s!"page {page.map (·.text? "name")}"
+  -- Update and delete.
+  IO.println s!"updated {← check (c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.filter (col "vip" =. bool true)))}"
+  IO.println s!"updated {← check (c.updateRow "users" (⟨0, "Bob", 18, 3.5, true, some "grown"⟩ : User) (col "name" =. str "Bob"))}"
+  let bob ← check (c.fetchAs User (Sql.from "users" |>.filter (col "name" =. str "Bob")))
+  IO.println s!"bob {bob.map User.show}"
+  -- Upsert and insert-or-ignore.
+  let up := (insertInto "users" [("name", str "Dee"), ("age", int 26)]).upsert ["name"]
+  IO.println s!"upsert {← check (c.execute up)}"
+  IO.println s!"ignore {← check (c.execute ((insertInto "users" [("name", str "Ann"), ("age", int 1)]).orIgnore))}"
+  IO.println s!"dee {(← check (c.fetchOne (Sql.from "users" |>.filter (col "name" =. str "Dee")))).map (·.int? "age")}"
+  -- A transaction that fails is rolled back.
+  say (← c.transaction (do
+    let _ ← c.execute (Sql.deleteFrom "orders")
+    c.execute (insertInto "users" [("name", str "Ann"), ("age", int 2)])))
+  IO.println s!"orders {← check (c.fetchValue (Sql.from "orders" |>.select [countAll]))}"
+  IO.println s!"deleted {← check (c.execute (Sql.deleteFrom "users" |>.filter (col "name" =. str "Dee")))}"
+  IO.println s!"orders {← check (c.fetchValue (Sql.from "orders" |>.select [countAll]))}"
+  -- Errors carry the database's message; mapping errors name the column.
+  say (← c.fetch (Sql.from "users" |>.select [col "nope"]))
+  say (← c.fetch (Sql.from "nosuch"))
+  say (← c.execute (insertInto "orders" [("user_id", int 42), ("total", real 1.0)]))
+  match ← c.fetchAs User (Sql.from "users" |>.select [col "id", col "name"]) with
+  | .ok _ => IO.println "unexpected"
+  | .error e => IO.println s!"error: {e}"
+  say (← Database.connect "mysql://x")
+  match ← Database.connect "postgresql://nobody@127.0.0.1:1/none" with
+  | .ok _ => IO.println "unexpected"
+  | .error _ => IO.println "postgres: error"
+  c.close
+
+-- expect: dialect Sql.Dialect.sqlite
+-- expect: inserted Ann as 1
+-- expect: inserted Bob as 2
+-- expect: inserted Chen 陳 as 3
+-- expect: inserted Dee as 4
+-- expect: 4 Dee 25 2.0 true none
+-- expect: 1 Ann 31 4.5 true (some first)
+-- expect: 3 Chen 陳 45 4.75 false (some it's 中文)
+-- expect: Dee (some 1) (some 99.0)
+-- expect: Ann (some 2) (some 30.5)
+-- expect: Chen 陳 (some 3) (some 10.25)
+-- expect: count 4
+-- expect: max age 45
+-- expect: like 1
+-- expect: in 2
+-- expect: one (some Chen 陳)
+-- expect: none
+-- expect: page [(some Chen 陳), (some Dee)]
+-- expect: updated 2
+-- expect: updated 1
+-- expect: bob [2 Bob 18 3.5 true (some grown)]
+-- expect: upsert 1
+-- expect: ignore 0
+-- expect: dee (some (some 26))
+-- expect: error: UNIQUE constraint failed: users.name
+-- expect: orders 6
+-- expect: deleted 1
+-- expect: orders 5
+-- expect: error: no such column: "nope" - should this be a string literal in single-quotes?
+-- expect: error: no such table: nosuch
+-- expect: error: FOREIGN KEY constraint failed
+-- expect: error: column `age`: missing
+-- expect: error: unknown database URL `mysql://x` (sqlite:… or postgres://…)
+-- expect: postgres: error

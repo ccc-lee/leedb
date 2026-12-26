@@ -1,7 +1,7 @@
 [package]
 name = "leedb"
-version = "0.3.0"
-description = "Databases for Lee: SQLite (C shim over libsqlite3) and full-text search (tantivy)"
+version = "0.4.0"
+description = "Databases for Lee: SQLite, PostgreSQL, a query builder with light ORM, and full-text search (tantivy)"
 main = "src/Sqlite.lee"
 
 # `lee build` compiles the SQLite shim into the program and links the system's
@@ -13,6 +13,6 @@ main = "src/Sqlite.lee"
 # built, so Sqlite needs no Rust; calling Search then reports the missing
 # function. Projects that depend on leedb get all of it.
 [ffi]
-build = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.a", "-ldl", "-lm"]
-run = ["native/leedb.c", "-lsqlite3", "native/lib/libleefts.so"]
+build = ["native/leedb.c", "native/leepg.c", "-lsqlite3", "native/lib/libleefts.a", "-ldl", "-lm"]
+run = ["native/leedb.c", "native/leepg.c", "-lsqlite3", "-ldl", "native/lib/libleefts.so"]
 optional = true

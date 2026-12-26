@@ -1,0 +1,43 @@
+/-!
+One entry point for every backend: `Database.connect url` opens a
+`Sql.Conn` for the query builder and mapping of module `Sql`, choosing the
+backend by the URL's scheme. `import Database` inside this package,
+`import leedb.Database` from a project that depends on leedb.
+
+| URL | backend |
+|---|---|
+| `sqlite::memory:` | SQLite, a new in-memory database |
+| `sqlite:app.db`, `sqlite:///abs/path/app.db` | SQLite file (created if missing) |
+| `postgres://user:pw@host:5432/db`, `postgresql://…` | PostgreSQL (libpq) |
+
+The same program then runs on either backend: the builder renders each
+query in the connection's dialect. SQLite connections opened here enforce
+foreign keys (`PRAGMA foreign_keys = ON`), as PostgreSQL does.
+-/
+
+import Sql
+import Postgres
+
+namespace Database
+
+def dbError (msg : String) : IO.Error := ⟨.other, "", "", msg⟩
+
+/-- Opens a connection for a URL (see the table above). -/
+def connect (url : String) : IO (Except IO.Error Sql.Conn) := do
+  if url.startsWith "postgres://" || url.startsWith "postgresql://" then
+    Postgres.open_ url
+  else if url.startsWith "sqlite:" then
+    let rest := url.drop 7
+    let path := if rest.startsWith "//" then rest.drop 2 else rest
+    let path := if path == "" then ":memory:" else path
+    match ← Sqlite.open path with
+    | .error e => return .error e
+    | .ok db =>
+      -- Enforce REFERENCES (and ON DELETE CASCADE) as other databases do.
+      match ← db.exec "PRAGMA foreign_keys = ON" with
+      | .error e => return .error e
+      | .ok _ => return .ok (Sql.sqlite db)
+  else
+    return .error (dbError s!"unknown database URL `{url}` (sqlite:… or postgres://…)")
+
+end Database

@@ -1,0 +1,85 @@
+-- A small shop on any backend: the same code, the database chosen by URL.
+--   lee run examples/Shop.lee                                  (SQLite in memory)
+--   lee run examples/Shop.lee sqlite:build/shop.db             (SQLite file)
+--   lee run examples/Shop.lee postgresql://me@localhost/shop   (PostgreSQL)
+--   lee build -o build/Shop examples/Shop.lee && ./build/Shop [URL]
+
+import Database
+
+open Sql
+
+structure Product where
+  id : Int
+  name : String
+  price : Float
+  stock : Nat
+
+instance : FromRow Product where
+  fromRow r := do
+    let id ← r.int "id"
+    let name ← r.text "name"
+    let price ← r.real "price"
+    let stock ← r.nat "stock"
+    return ⟨id, name, price, stock⟩
+
+instance : ToRow Product where
+  toRow p := [("name", .text p.name), ("price", .real p.price), ("stock", .int (Int.ofNat p.stock))]
+
+def check {α : Type} [Inhabited α] (r : IO (Except IO.Error α)) : IO α := do
+  IO.ofExcept (← r)
+
+def main (args : List String) : IO Unit := do
+  -- (`lee run FILE -- ARGS` passes the `--` too: doc/lee-requests.md #6)
+  let url := (args.dropWhile (· == "--")).headD "sqlite::memory:"
+  let c ← check (Database.connect url)
+  IO.println s!"connected: {repr c.dialect}"
+  -- Fresh tables, written once for every backend.
+  check (c.dropTable "sales")
+  check (c.dropTable "products")
+  check (c.createTable "products" [Column.id "id", (Column.text "name").notNull.unique,
+    (Column.real "price").notNull, (Column.integer "stock").notNull.default (.int 0)])
+  check (c.createTable "sales" [Column.id "id",
+    (Column.integer "product").notNull.referencesCascade "products" "id",
+    (Column.integer "qty").notNull, (Column.text "buyer").notNull])
+  -- Products as Lee structures.
+  let products : List Product :=
+    [⟨0, "茶葉 Tea", 12.5, 40⟩, ⟨0, "Coffee", 8.75, 25⟩, ⟨0, "Cocoa", 6.0, 0⟩, ⟨0, "Matcha", 15.0, 10⟩]
+  for p in products do
+    let _ ← check (c.insertRow "products" "id" p)
+  -- Sales, in one transaction: each also lowers the stock.
+  let sales := [("茶葉 Tea", 3, "Ann"), ("Coffee", 5, "Bob"), ("茶葉 Tea", 2, "Bob"), ("Matcha", 1, "Ann")]
+  let _ ← check (c.transaction (do
+    for (name, qty, buyer) in sales do
+      let p ← check (c.fetchOne (Sql.from "products" |>.select [col "id"] |>.filter (col "name" =. str name)))
+      let pid := (p.bind (·.int? "id")).getD 0
+      let _ ← check (c.execute (insertInto "sales" [("product", int pid), ("qty", int qty), ("buyer", str buyer)]))
+      let _ ← check (c.execute (Sql.update "products" [("stock", col "stock" -. int qty)] |>.filter (col "id" =. int pid)))
+    return Except.ok ()))
+  IO.println "\nin stock, cheapest first:"
+  let inStock ← check (c.fetchAs Product (Sql.from "products" |>.filter (col "stock" >. 0) |>.orderBy (col "price")))
+  for p in inStock do
+    IO.println s!"  {p.name}: {p.price} ({p.stock} left)"
+  IO.println "\nrevenue by product:"
+  let report := Sql.from "products"
+    |>.select [col "products.name", (sum (col "sales.qty")).as "sold",
+               (sum (col "sales.qty" *. col "products.price")).as "revenue"]
+    |>.join "sales" (col "sales.product" =. col "products.id")
+    |>.groupBy [col "products.id", col "products.name"]
+    |>.orderByDesc (col "revenue")
+  let rows ← check (c.fetchRows report)
+  for r in rows do
+    IO.println s!"  {(r.text? "name").getD "?"}: {(r.int? "sold").getD 0} sold, {(r.real? "revenue").getD 0.0}"
+  IO.println "\nbuyers who spent over 30:"
+  let big := Sql.from "sales"
+    |>.select [col "buyer", (sum (col "qty" *. col "price")).as "spent"]
+    |>.join "products" (col "products.id" =. col "sales.product")
+    |>.groupBy [col "buyer"]
+    |>.having (sum (col "qty" *. col "price") >. real 30.0)
+    |>.orderBy (col "buyer")
+  let buyers ← check (c.fetchRows big)
+  for r in buyers do
+    IO.println s!"  {(r.text? "buyer").getD "?"}: {(r.real? "spent").getD 0.0}"
+  -- The SQL behind a query, in this connection's dialect.
+  let (sql, ps) := toSql c.dialect big
+  IO.println s!"\n{sql}\n  {ps.map toString}"
+  c.close
