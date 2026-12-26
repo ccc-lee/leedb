@@ -1,0 +1,52 @@
+-- Create a table, insert every kind of value with `?` parameters, read it back.
+
+import Sqlite
+
+def printResult (r : Sqlite.Result) : IO Unit := do
+  IO.println (", ".intercalate r.columns.toList)
+  for row in r.rows do
+    IO.println (" | ".intercalate (row.toList.map toString))
+
+def main : IO Unit := do
+  let db ← IO.ofExcept (← Sqlite.open ":memory:")
+  IO.ofExcept (← db.exec "CREATE TABLE v (id INTEGER PRIMARY KEY, x)")
+  let vals : List Sqlite.Value :=
+    [ .null, .int 0, .int (-1), .int 42,
+      .int 9223372036854775807, .int (-9223372036854775808),
+      .real 0.1, .real (-2.5e300), .real 1e-310,
+      .text "", .text "it's \"quoted\"", .text "中文 ünïcode 😀",
+      .blob #[], .blob #[0, 1, 127, 128, 255] ]
+  for v in vals do
+    let n ← IO.ofExcept (← db.run "INSERT INTO v (x) VALUES (?)" [v])
+    unless n == 1 do IO.println "changes?"
+  IO.println s!"last rowid {← db.lastInsertRowid}"
+  let r ← IO.ofExcept (← db.query "SELECT id, x, typeof(x) AS t FROM v ORDER BY id" [])
+  printResult r
+  -- Every value comes back exactly as it went in.
+  let back := r.rows.toList.map (fun row => row.get! 1)
+  IO.println s!"round trip: {back == vals}"
+  -- Parameters in a WHERE clause, several of them, of several types.
+  let q ← IO.ofExcept (← db.query "SELECT id FROM v WHERE x = ? OR x = ?2 OR x = ?3"
+    [.int (-1), .text "中文 ünïcode 😀", .real 0.1])
+  let ids := q.rows.toList.map (fun row => toString (row.get! 0))
+  IO.println ("found " ++ ", ".intercalate ids)
+  db.close
+
+-- expect: last rowid 14
+-- expect: id, x, t
+-- expect: 1 | NULL | null
+-- expect: 2 | 0 | integer
+-- expect: 3 | -1 | integer
+-- expect: 4 | 42 | integer
+-- expect: 5 | 9223372036854775807 | integer
+-- expect: 6 | -9223372036854775808 | integer
+-- expect: 7 | 0.1 | real
+-- expect: 8 | -2.5e300 | real
+-- expect: 9 | 1e-310 | real
+-- expect: 10 |  | text
+-- expect: 11 | it's "quoted" | text
+-- expect: 12 | 中文 ünïcode 😀 | text
+-- expect: 13 | x'' | blob
+-- expect: 14 | x'00017f80ff' | blob
+-- expect: round trip: true
+-- expect: found 3, 7, 12

@@ -1,0 +1,82 @@
+-- Errors carry SQLite's message; transactions with BEGIN/COMMIT/ROLLBACK.
+
+import Sqlite
+
+def say {α : Type} (r : Except IO.Error α) : IO Unit :=
+  match r with
+  | .ok _ => IO.println "ok"
+  | .error e => IO.println s!"error: {e}"
+
+def count (db : Sqlite.Db) : IO String := do
+  match ← db.query "SELECT count(*) FROM t" [] with
+  | .ok r => return toString ((r.rows.get! 0).get! 0)
+  | .error e => return toString e
+
+def main : IO Unit := do
+  let db ← IO.ofExcept (← Sqlite.open ":memory:")
+  say (← db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
+  -- Bad SQL, a missing table, a constraint, a wrong number of parameters.
+  say (← db.exec "CREAT TABLE x (a)")
+  say (← db.query "SELECT * FROM nope" [])
+  say (← db.run "INSERT INTO t (name) VALUES (?)" [.null])
+  say (← db.run "INSERT INTO t (name) VALUES (?)" [])
+  say (← db.run "INSERT INTO t (name) VALUES (?)" [.text "a", .text "b"])
+  say (← db.run "SELECT 1; SELECT 2" [])
+  say (← db.run "" [])
+  -- A failure leaves the connection usable.
+  say (← db.run "INSERT INTO t (name) VALUES (?)" [.text "a"])
+  say (← db.run "INSERT INTO t (name) VALUES (?)" [.text "a"])
+  -- A script inside a transaction: committed.
+  say (← db.exec "BEGIN; INSERT INTO t (name) VALUES ('b'); INSERT INTO t (name) VALUES ('c'); COMMIT;")
+  IO.println (← count db)
+  -- Rolled back by hand.
+  say (← db.exec "BEGIN")
+  say (← db.run "INSERT INTO t (name) VALUES (?)" [.text "d"])
+  IO.println (← count db)
+  say (← db.exec "ROLLBACK")
+  IO.println (← count db)
+  -- Db.transaction rolls back when its body fails …
+  say (← db.transaction (do
+    let _ ← db.run "INSERT INTO t (name) VALUES (?)" [.text "e"]
+    db.run "INSERT INTO t (name) VALUES (?)" [.text "a"]))
+  IO.println (← count db)
+  -- … and commits when it succeeds.
+  say (← db.transaction (do
+    let _ ← db.run "INSERT INTO t (name) VALUES (?)" [.text "e"]
+    db.run "INSERT INTO t (name) VALUES (?)" [.text "f"]))
+  IO.println (← count db)
+  -- UPDATE and DELETE report the rows they changed.
+  match ← db.run "UPDATE t SET name = name || '!' WHERE id > ?" [.int 2] with
+  | .ok n => IO.println s!"updated {n}"
+  | .error e => IO.println s!"error: {e}"
+  match ← db.run "DELETE FROM t" [] with
+  | .ok n => IO.println s!"deleted {n}"
+  | .error e => IO.println s!"error: {e}"
+  db.close
+  -- A database that cannot be opened.
+  say (← Sqlite.open "/nonexistent/dir/x.db")
+
+-- expect: ok
+-- expect: error: near "CREAT": syntax error
+-- expect: error: no such table: nope
+-- expect: error: NOT NULL constraint failed: t.name
+-- expect: error: the statement takes 1 parameters, 0 given
+-- expect: error: the statement takes 1 parameters, 2 given
+-- expect: error: more than one SQL statement (use exec for scripts)
+-- expect: error: no SQL statement
+-- expect: ok
+-- expect: error: UNIQUE constraint failed: t.name
+-- expect: ok
+-- expect: 3
+-- expect: ok
+-- expect: ok
+-- expect: 4
+-- expect: ok
+-- expect: 3
+-- expect: error: UNIQUE constraint failed: t.name
+-- expect: 3
+-- expect: ok
+-- expect: 5
+-- expect: updated 3
+-- expect: deleted 5
+-- expect: error: unable to open database file

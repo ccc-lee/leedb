@@ -1,0 +1,268 @@
+/-!
+SQLite databases for Lee, through a thin C shim over the system's
+`libsqlite3` (`native/leedb.c`). `import Sqlite` inside this package,
+`import leedb` from a project that depends on it.
+
+```
+let db ← IO.ofExcept (← Sqlite.open "app.db")   -- ":memory:": in memory
+let _ ← IO.ofExcept (← db.exec "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, name TEXT)")
+let _ ← IO.ofExcept (← db.run "INSERT INTO t (name) VALUES (?)" [.text "lee"])
+let r ← IO.ofExcept (← db.query "SELECT id, name FROM t WHERE id > ?" [.int 0])
+for row in r.rows do
+  IO.println (row.toList.map toString)
+db.close
+```
+
+Parameters are written `?` (or `?1`, `?2`, …) and given in order, so a
+value never needs quoting. `exec` runs a script of statements without
+parameters; `run` one statement, giving the number of rows it changed;
+`query` one statement, giving its column names and rows. Every operation
+returns `Except IO.Error`; the error's text is SQLite's message.
+Integers are 64-bit (outside that range they wrap); reals keep every bit.
+Text may not contain the character NUL (C strings carry it across).
+-/
+
+import Std.Int
+import Std.Hex
+
+namespace Sqlite
+
+/-! ## The C shim (`native/leedb.c`) -/
+
+namespace C
+
+@[extern_c "leedb_error"] opaque error : IO String
+@[extern_c "leedb_version"] opaque version : IO String
+@[extern_c "leedb_open"] opaque openDb (path : String) : IO Ptr
+@[extern_c "leedb_close"] opaque close (db : Ptr) : IO Unit
+@[extern_c "leedb_exec"] opaque exec (db : Ptr) (sql : String) : IO Bool
+@[extern_c "leedb_changes"] opaque changes (db : Ptr) : IO UInt64
+@[extern_c "leedb_last_insert_rowid"] opaque lastInsertRowid (db : Ptr) : IO UInt64
+@[extern_c "leedb_prepare"] opaque prepare (db : Ptr) (sql : String) : IO Ptr
+@[extern_c "leedb_finalize"] opaque finalize (st : Ptr) : IO Unit
+@[extern_c "leedb_param_count"] opaque paramCount (st : Ptr) : IO UInt64
+@[extern_c "leedb_bind_null"] opaque bindNull (st : Ptr) (i : UInt64) : IO Bool
+@[extern_c "leedb_bind_int"] opaque bindInt (st : Ptr) (i v : UInt64) : IO Bool
+@[extern_c "leedb_bind_real"] opaque bindReal (st : Ptr) (i bits : UInt64) : IO Bool
+@[extern_c "leedb_bind_text"] opaque bindText (st : Ptr) (i : UInt64) (s : String) : IO Bool
+@[extern_c "leedb_bind_blob_hex"] opaque bindBlobHex (st : Ptr) (i : UInt64) (hex : String) : IO Bool
+@[extern_c "leedb_step"] opaque step (st : Ptr) : IO UInt64
+@[extern_c "leedb_column_count"] opaque columnCount (st : Ptr) : IO UInt64
+@[extern_c "leedb_column_name"] opaque columnName (st : Ptr) (i : UInt64) : IO String
+@[extern_c "leedb_column_type"] opaque columnType (st : Ptr) (i : UInt64) : IO UInt64
+@[extern_c "leedb_column_int"] opaque columnInt (st : Ptr) (i : UInt64) : IO UInt64
+@[extern_c "leedb_column_real"] opaque columnReal (st : Ptr) (i : UInt64) : IO UInt64
+@[extern_c "leedb_column_text"] opaque columnText (st : Ptr) (i : UInt64) : IO String
+@[extern_c "leedb_column_blob_hex"] opaque columnBlobHex (st : Ptr) (i : UInt64) : IO String
+
+end C
+
+/-! ## Values -/
+
+/-- A value in a database: SQLite's five storage classes. -/
+inductive Value where
+  | null
+  | int (i : Int)
+  | real (x : Float)
+  | text (s : String)
+  | blob (b : Array UInt8)
+  deriving BEq, Repr, Inhabited
+
+def Value.toString : Value → String
+  | .null => "NULL"
+  | .int i => ToString.toString i
+  | .real x => ToString.toString x
+  | .text s => s
+  | .blob b => "x'" ++ Hex.encode b ++ "'"
+
+instance : ToString Value := ⟨Value.toString⟩
+
+/-- The integer, if the value is one. -/
+def Value.int? : Value → Option Int
+  | .int i => some i
+  | _ => none
+
+/-- The real, if the value is one. -/
+def Value.real? : Value → Option Float
+  | .real x => some x
+  | _ => none
+
+/-- The text, if the value is text. -/
+def Value.text? : Value → Option String
+  | .text s => some s
+  | _ => none
+
+/-- The bytes, if the value is a blob. -/
+def Value.blob? : Value → Option (Array UInt8)
+  | .blob b => some b
+  | _ => none
+
+def Value.isNull : Value → Bool
+  | .null => true
+  | _ => false
+
+def two64 : Nat := 18446744073709551616
+
+/-- An integer as 64-bit two's complement (wrapping outside the range). -/
+def encodeInt : Int → UInt64
+  | .ofNat n => UInt64.ofNat (n % two64)
+  | .negSucc n => UInt64.ofNat (two64 - 1 - n % two64)
+
+/-- 64-bit two's complement back to an integer. -/
+def decodeInt (w : UInt64) : Int :=
+  let b := w.toNat
+  if b < 9223372036854775808 then .ofNat b else .negSucc (two64 - 1 - b)
+
+/-! ## Connections -/
+
+/-- An open database connection. -/
+structure Db where
+  h : Ptr
+
+instance : Inhabited Db := ⟨⟨Ptr.null⟩⟩
+
+/-- What a query gives: the column names, then each row's values. -/
+structure Result where
+  columns : Array String
+  rows : Array (Array Value)
+  deriving Inhabited
+
+/-- An error with SQLite's message as its text. -/
+def sqlError (msg : String) : IO.Error := ⟨.other, "", "", msg⟩
+
+/-- The last failure's message as an error. -/
+def lastError {α : Type} : IO (Except IO.Error α) := do
+  return .error (sqlError (← C.error))
+
+/-- The version of the SQLite library in use, such as `3.43.2`. -/
+def version : IO String := C.version
+
+end Sqlite
+
+-- `open` is a keyword, so the name is written in full outside the namespace.
+/-- Opens (creating if need be) the database at `path`; `":memory:"` is a
+new database in memory. `file:` URIs work too. -/
+def Sqlite.open (path : String) : IO (Except IO.Error Sqlite.Db) := do
+  let h ← Sqlite.C.openDb path
+  if h.isNull then Sqlite.lastError else return .ok ⟨h⟩
+
+namespace Sqlite
+
+/-- Closes the connection. -/
+def Db.close (db : Db) : IO Unit := C.close db.h
+
+/-- Runs a script: one or more statements separated by `;`, without
+parameters. -/
+def Db.exec (db : Db) (sql : String) : IO (Except IO.Error Unit) := do
+  if (← C.exec db.h sql) then return .ok () else lastError
+
+/-- The rowid of the last row inserted on this connection. -/
+def Db.lastInsertRowid (db : Db) : IO Int := do
+  return decodeInt (← C.lastInsertRowid db.h)
+
+/-! ## Statements -/
+
+def bindOne (st : Ptr) (i : UInt64) : Value → IO Bool
+  | .null => C.bindNull st i
+  | .int n => C.bindInt st i (encodeInt n)
+  | .real x => C.bindReal st i (UInt64.ofNat x.toBits)
+  | .text s => C.bindText st i s
+  | .blob b => C.bindBlobHex st i (Hex.encode b)
+
+def bindAll (st : Ptr) (i : Nat) : List Value → IO (Except IO.Error Unit)
+  | [] => pure (.ok ())
+  | v :: vs => do
+    if (← bindOne st (UInt64.ofNat i) v) then bindAll st (i + 1) vs else lastError
+
+/-- One statement, prepared, with its parameters bound. The caller
+finalizes it. -/
+def prepare (db : Db) (sql : String) (ps : List Value) : IO (Except IO.Error Ptr) := do
+  let st ← C.prepare db.h sql
+  if st.isNull then return .error (sqlError (← C.error))
+  let n := (← C.paramCount st).toNat
+  if n != ps.length then
+    C.finalize st
+    return .error (sqlError s!"the statement takes {n} parameters, {ps.length} given")
+  match ← bindAll st 1 ps with
+  | .error e =>
+    C.finalize st
+    return .error e
+  | .ok _ => return .ok st
+
+def column (st : Ptr) (i : UInt64) : IO Value := do
+  let t := (← C.columnType st i).toNat
+  if t == 1 then
+    return .int (decodeInt (← C.columnInt st i))
+  else if t == 2 then
+    return .real (Float.ofBits (← C.columnReal st i).toNat)
+  else if t == 3 then
+    return .text (← C.columnText st i)
+  else if t == 4 then
+    match Hex.decode (← C.columnBlobHex st i) with
+    | some b => return .blob b
+    | none => return .null
+  else
+    return .null
+
+def row (st : Ptr) (n : Nat) : IO (Array Value) := do
+  let mut r := #[]
+  for i in List.range n do
+    r := r.push (← column st (UInt64.ofNat i))
+  return r
+
+/-- Steps to the end, collecting the rows when `keep`. -/
+partial def steps (st : Ptr) (n : Nat) (keep : Bool) (acc : Array (Array Value)) :
+    IO (Except IO.Error (Array (Array Value))) := do
+  let s := (← C.step st).toNat
+  if s == 1 then
+    if keep then steps st n keep (acc.push (← row st n)) else steps st n keep acc
+  else if s == 0 then
+    return .ok acc
+  else
+    lastError
+
+/-- Runs one statement with parameters; the number of rows it inserted,
+updated or deleted. -/
+def Db.run (db : Db) (sql : String) (ps : List Value) : IO (Except IO.Error Nat) := do
+  match ← prepare db sql ps with
+  | .error e => return .error e
+  | .ok st =>
+    let r ← steps st 0 false #[]
+    C.finalize st
+    match r with
+    | .error e => return .error e
+    | .ok _ => return .ok (← C.changes db.h).toNat
+
+/-- Runs one query with parameters: its column names and rows. -/
+def Db.query (db : Db) (sql : String) (ps : List Value) : IO (Except IO.Error Result) := do
+  match ← prepare db sql ps with
+  | .error e => return .error e
+  | .ok st =>
+    let n := (← C.columnCount st).toNat
+    let mut cols := #[]
+    for i in List.range n do
+      cols := cols.push (← C.columnName st (UInt64.ofNat i))
+    let r ← steps st n true #[]
+    C.finalize st
+    match r with
+    | .error e => return .error e
+    | .ok rows => return .ok ⟨cols, rows⟩
+
+/-- Runs `body` inside `BEGIN` … `COMMIT`; if it fails, `ROLLBACK`. -/
+def Db.transaction {α : Type} (db : Db) (body : IO (Except IO.Error α)) :
+    IO (Except IO.Error α) := do
+  match ← db.exec "BEGIN" with
+  | .error e => return .error e
+  | .ok _ =>
+    match ← body with
+    | .error e =>
+      let _ ← db.exec "ROLLBACK"
+      return .error e
+    | .ok v =>
+      match ← db.exec "COMMIT" with
+      | .error e =>
+        let _ ← db.exec "ROLLBACK"
+        return .error e
+      | .ok _ => return .ok v
+
+end Sqlite
