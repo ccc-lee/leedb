@@ -9,7 +9,7 @@
 - **`Search`**（`src/Search.lee`）：以 [tantivy](https://github.com/quickwit-oss/tantivy)（Rust，類似 Lucene）為核心的全文檢索
   引擎。一層 C ABI（`native/fts`）包裝它；API 提供 schema、文件、以 tantivy 查詢語言排序的搜尋、摘要（snippet）、刪除與
   commit，索引可放在磁碟或記憶體。中文、日文、韓文開箱即可搜尋（每個 CJK 字是一個詞，多字的查詢視為片語）。
-- **`Sql`**（`src/Sql.lee`）：鏈式 API 的查詢建構器（`Sql.from "users" |>.filter … |>.join … |>.orderBy …`），加上輕量的
+- **`Sql`**（`src/Sql.lee`）：鏈式 API 的查詢建構器（`Sql.from "users" |>.where … |>.join … |>.orderBy …`），加上輕量的
   物件關聯對映（為自己的 structure 寫 `FromRow`／`ToRow` instance，資料列與 structure 互轉）。查詢依連線的方言（SQLite、
   PostgreSQL、MySQL）產生 SQL，透過與後端無關的 `Sql.Conn` 執行。
 - **`Postgres`**（`src/Postgres.lee`）：透過 libpq（`native/leepg.c`）連 PostgreSQL，可直接下 SQL，也可當成 `Sql.Conn`。
@@ -18,7 +18,7 @@
 
 ## 快速開始
 
-有 `lee`（2.13 以上）與 C 編譯器，SQLite 就能直接使用：
+有 `lee`（2.14 以上）與 C 編譯器，SQLite 就能直接使用：
 
 ```bash
 lee run examples/Books.lee        # SQLite 範例（VM）
@@ -169,19 +169,19 @@ def main (args : List String) : IO Unit := do
   let c ← IO.ofExcept (← Database.connect (args.headD "sqlite::memory:"))   -- 或 "postgres://me@localhost/app"
   IO.ofExcept (← c.createTable "users" [Column.id "id", (Column.text "name").notNull.unique, Column.integer "age"])
   let id ← IO.ofExcept (← c.insertRow "users" "id" (⟨0, "Ann", 31⟩ : User))
-  let adults ← IO.ofExcept (← c.fetchAs User (Sql.from "users" |>.filter (col "age" >=. 18) |>.orderBy (col "name")))
+  let adults ← IO.ofExcept (← c.fetchAs User (Sql.from "users" |>.where (col "age" >=. 18) |>.orderBy (col "name")))
   for u in adults do IO.println s!"{u.id} {u.name} {u.age}"                -- 1 Ann 31
-  let n ← IO.ofExcept (← c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.filter (col "id" =. int id)))
+  let n ← IO.ofExcept (← c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.where (col "id" =. int id)))
   IO.println s!"{n} updated"                                                 -- 1 updated
   c.close
 ```
 
 | | |
 |---|---|
-| `Sql.from t`、`Sql.fromAs t a` | SELECT，再以 `.select [欄位]`、`.distinct`、`.filter 條件`（多個以 AND 連接）、`.join t on`、`.leftJoin t on`、`.joinAs`／`.leftJoinAs t a on`、`.crossJoin t`、`.groupBy [..]`、`.having 條件`、`.orderBy e`、`.orderByDesc e`、`.limit n`、`.offset n`、`.page k size` 細化 |
+| `Sql.from t`、`Sql.fromAs t a` | SELECT，再以 `.select [欄位]`、`.distinct`、`.where 條件`（多個以 AND 連接；別名 `.filter`）、`.join t on`、`.leftJoin t on`、`.joinAs`／`.leftJoinAs t a on`、`.crossJoin t`、`.groupBy [..]`、`.having 條件`、`.orderBy e`、`.orderByDesc e`、`.limit n`、`.offset n`、`.page k size` 細化 |
 | 運算式 | `col "t.c"`、`int`、`real`、`str`、`blob`、`bool`、`null`、`val v`、數字；`=.` `<>.` `<.` `<=.` `>.` `>=.` `~.`（LIKE）`&&.` `\|\|.` `+.` `-.` `*.` `/.` `++.`（字串串接）；`isNull`、`isNotNull`、`isIn e [..]`、`notIn`、`between`、`not`、`allOf`、`anyOf`；`count`、`countAll`、`sum`、`avg`、`min`、`max`、`lower`、`upper`、`length`、`coalesce`、`fn 名稱 參數`；`e.as "名稱"`；其他用 `raw "含 ? 的 SQL" [值]` |
 | `insertInto t [(c, e)]`、`insertRows t cols rows` | INSERT；`.orIgnore`、`.upsert [鍵]`（`ON CONFLICT … DO UPDATE`／MySQL `ON DUPLICATE KEY`）、`.returning [欄位]` |
-| `Sql.update t [(c, e)]`、`Sql.deleteFrom t` | UPDATE（`.set c e`）與 DELETE，加 `.filter 條件`（沒加就是全部資料列） |
+| `Sql.update t [(c, e)]`、`Sql.deleteFrom t` | UPDATE（`.set c e`）與 DELETE，加 `.where 條件`（沒加就是全部資料列） |
 | `Column.id`、`.integer`、`.text`、`.real`、`.blob`、`.bool`、`.any` | `c.createTable` 的欄位，可加 `.primaryKey`、`.notNull`、`.unique`、`.default v`、`.references t c`、`.referencesCascade t c`、`.check sql`；型別與自動編號主鍵依方言產生 |
 | `Sql.Conn` | `c.fetch q`（欄位與資料列）、`c.fetchRows`、`c.fetchOne`、`c.fetchValue`、`c.fetchAs T q`、`c.execute q`（更動列數）、`c.fetchInsert`、`c.insert t x`、`c.insertRow t key x`（新的鍵值）、`c.updateRow t x cond`、`c.createTable`、`c.dropTable`、`c.transaction body`、`c.exec script`、`c.close`、`c.dialect` |
 | `Row` | `r.get? c`、`r.int? c`、`r.real? c`、`r.text? c`；給 `FromRow` 用：`r.int c`、`r.nat c`、`r.real c`、`r.text c`、`r.bool c`、`r.opt c Row.text`（NULL 為 `none`）；錯誤訊息會說明欄位不存在或型別不符 |
@@ -202,12 +202,11 @@ SELECT `name` FROM `users` WHERE (`age` >= ?) LIMIT ? OFFSET ?        -- MySQL
 否則為 `.real`；`bytea` 為 `.blob`，其餘為 `.text`。PostgreSQL 的錯誤訊息和 SQLite 一樣是一行：訊息本身，括號內附上細節
 （`duplicate key value violates unique constraint "users_name_key" (Key (name)=(Ann) already exists.)`）。MySQL 目前只有方言（能產生 SQL，還沒有
 MySQL 連線）。`Database.connect` 開的 SQLite 連線會強制外鍵；所有 SQLite 連線都把 `"x"` 嚴格當成識別字，拼錯的欄位會報錯
-（`no such column: "nope"`），而不是變成字串。另外 Lee 的 `|>.where` 無法解析（關鍵字），所以方法叫 `filter`；`(q).where c`
-也可以。
+（`no such column: "nope"`），而不是變成字串。
 
 `examples/Shop.lee` 在給定的任何 URL 上跑同一家商店（資料表、structure、交易、join、彙總、`HAVING`）：
-`lee run examples/Shop.lee`、`lee run examples/Shop.lee sqlite:build/shop.db`、
-`lee run examples/Shop.lee postgresql://me@localhost/shop`。
+`lee run examples/Shop.lee`、`lee run examples/Shop.lee -- sqlite:build/shop.db`、
+`lee run examples/Shop.lee -- postgresql://me@localhost/shop`。
 
 ## 運作方式
 
@@ -263,8 +262,8 @@ lee test
 ## 對 Lee 的需求
 
 [doc/lee-requests.md](doc/lee-requests.md) 列出 leedb 向 Lee 提出的需求。前四項已在 Lee 2.13.0 解決（`@[extern_c]` 支援位元組
-陣列、`[ffi] run` 可加連結參數、`«…»` 名稱、選用的 `[ffi]`），leedb 已改用。尚待處理：`|>.` 後接關鍵字名稱的方法（#5），
-以及 `lee run FILE -- ARGS` 會把 `--` 傳給 `main`（#6）。
+陣列、`[ffi] run` 可加連結參數、`«…»` 名稱、選用的 `[ffi]`），leedb 已改用。接下來的 `q |>.where c`（#5）
+與 `lee run FILE -- ARGS` 不再傳入 `--`（#6）已在 Lee 2.14.0 解決。
 
 ## 授權
 

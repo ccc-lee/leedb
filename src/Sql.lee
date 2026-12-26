@@ -19,8 +19,8 @@ let rows ← IO.ofExcept (← conn.fetchRows q)
 Every value becomes a parameter (`?` for SQLite and MySQL, `$1`, `$2`, …
 for PostgreSQL), never SQL text, so nothing needs escaping; table and column
 names are quoted as identifiers. `q.toSql dialect` shows the SQL and its
-parameters. `where` is a Lee keyword after `|>.`, so the condition method is
-`filter` (`(q).where c` works too).
+parameters. Conditions: `q |>.where c` (Lee 2.14+), or its alias
+`q |>.filter c`; several are ANDed.
 
 Mapping: give a structure `FromRow` (read it from a `Row`) and `ToRow` (its
 column values) instances, then `conn.fetchAs`, `conn.insertRow`,

@@ -1,7 +1,7 @@
 -- A small shop on any backend: the same code, the database chosen by URL.
 --   lee run examples/Shop.lee                                  (SQLite in memory)
---   lee run examples/Shop.lee sqlite:build/shop.db             (SQLite file)
---   lee run examples/Shop.lee postgresql://me@localhost/shop   (PostgreSQL)
+--   lee run examples/Shop.lee -- sqlite:build/shop.db          (SQLite file)
+--   lee run examples/Shop.lee -- postgresql://me@localhost/shop   (PostgreSQL)
 --   lee build -o build/Shop examples/Shop.lee && ./build/Shop [URL]
 
 import Database
@@ -29,8 +29,7 @@ def check {α : Type} [Inhabited α] (r : IO (Except IO.Error α)) : IO α := do
   IO.ofExcept (← r)
 
 def main (args : List String) : IO Unit := do
-  -- (`lee run FILE -- ARGS` passes the `--` too: doc/lee-requests.md #6)
-  let url := (args.dropWhile (· == "--")).headD "sqlite::memory:"
+  let url := args.headD "sqlite::memory:"
   let c ← check (Database.connect url)
   IO.println s!"connected: {repr c.dialect}"
   -- Fresh tables, written once for every backend.
@@ -50,13 +49,13 @@ def main (args : List String) : IO Unit := do
   let sales := [("茶葉 Tea", 3, "Ann"), ("Coffee", 5, "Bob"), ("茶葉 Tea", 2, "Bob"), ("Matcha", 1, "Ann")]
   let _ ← check (c.transaction (do
     for (name, qty, buyer) in sales do
-      let p ← check (c.fetchOne (Sql.from "products" |>.select [col "id"] |>.filter (col "name" =. str name)))
+      let p ← check (c.fetchOne (Sql.from "products" |>.select [col "id"] |>.where (col "name" =. str name)))
       let pid := (p.bind (·.int? "id")).getD 0
       let _ ← check (c.execute (insertInto "sales" [("product", int pid), ("qty", int qty), ("buyer", str buyer)]))
-      let _ ← check (c.execute (Sql.update "products" [("stock", col "stock" -. int qty)] |>.filter (col "id" =. int pid)))
+      let _ ← check (c.execute (Sql.update "products" [("stock", col "stock" -. int qty)] |>.where (col "id" =. int pid)))
     return Except.ok ()))
   IO.println "\nin stock, cheapest first:"
-  let inStock ← check (c.fetchAs Product (Sql.from "products" |>.filter (col "stock" >. 0) |>.orderBy (col "price")))
+  let inStock ← check (c.fetchAs Product (Sql.from "products" |>.where (col "stock" >. 0) |>.orderBy (col "price")))
   for p in inStock do
     IO.println s!"  {p.name}: {p.price} ({p.stock} left)"
   IO.println "\nrevenue by product:"

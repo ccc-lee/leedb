@@ -1,6 +1,6 @@
 [package]
 name = "leedb"
-version = "0.4.1"
+version = "0.4.2"
 description = "Databases for Lee: SQLite, PostgreSQL, a query builder with light ORM, and full-text search (tantivy)"
 main = "src/Sqlite.lee"
 

@@ -10,7 +10,7 @@ Databases for [Lee](https://github.com/ccc-lee/lee) programs, through Lee's `@[e
   (Rust, Lucene-like). A C-ABI layer (`native/fts`) wraps it; the API gives schemas, documents, ranked queries in
   tantivy's query language, snippets, deletes and commits, on disk or in memory. Chinese, Japanese and Korean text is
   searchable out of the box (each CJK character is a term, a multi-character query is a phrase).
-- **`Sql`** (`src/Sql.lee`): a query builder with a chained API (`Sql.from "users" |>.filter … |>.join … |>.orderBy …`)
+- **`Sql`** (`src/Sql.lee`): a query builder with a chained API (`Sql.from "users" |>.where … |>.join … |>.orderBy …`)
   and a light object-relational mapping (`FromRow`/`ToRow` instances turn rows into your structures and back). Queries
   are rendered for the connection's dialect (SQLite, PostgreSQL, MySQL) and run through a backend-neutral `Sql.Conn`.
 - **`Postgres`** (`src/Postgres.lee`): PostgreSQL connections through libpq (`native/leepg.c`), raw or as a `Sql.Conn`.
@@ -19,7 +19,7 @@ Databases for [Lee](https://github.com/ccc-lee/lee) programs, through Lee's `@[e
 
 ## Quick start
 
-With `lee` (2.13 or later) and a C compiler, SQLite works at once:
+With `lee` (2.14 or later) and a C compiler, SQLite works at once:
 
 ```bash
 lee run examples/Books.lee        # the SQLite example on the VM
@@ -176,19 +176,19 @@ def main (args : List String) : IO Unit := do
   let c ← IO.ofExcept (← Database.connect (args.headD "sqlite::memory:"))   -- or "postgres://me@localhost/app"
   IO.ofExcept (← c.createTable "users" [Column.id "id", (Column.text "name").notNull.unique, Column.integer "age"])
   let id ← IO.ofExcept (← c.insertRow "users" "id" (⟨0, "Ann", 31⟩ : User))
-  let adults ← IO.ofExcept (← c.fetchAs User (Sql.from "users" |>.filter (col "age" >=. 18) |>.orderBy (col "name")))
+  let adults ← IO.ofExcept (← c.fetchAs User (Sql.from "users" |>.where (col "age" >=. 18) |>.orderBy (col "name")))
   for u in adults do IO.println s!"{u.id} {u.name} {u.age}"                -- 1 Ann 31
-  let n ← IO.ofExcept (← c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.filter (col "id" =. int id)))
+  let n ← IO.ofExcept (← c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.where (col "id" =. int id)))
   IO.println s!"{n} updated"                                                 -- 1 updated
   c.close
 ```
 
 | | |
 |---|---|
-| `Sql.from t`, `Sql.fromAs t a` | a SELECT, refined with `.select [cols]`, `.distinct`, `.filter cond` (several are ANDed), `.join t on`, `.leftJoin t on`, `.joinAs`/`.leftJoinAs t a on`, `.crossJoin t`, `.groupBy [es]`, `.having cond`, `.orderBy e`, `.orderByDesc e`, `.limit n`, `.offset n`, `.page k size` |
+| `Sql.from t`, `Sql.fromAs t a` | a SELECT, refined with `.select [cols]`, `.distinct`, `.where cond` (several are ANDed; alias `.filter`), `.join t on`, `.leftJoin t on`, `.joinAs`/`.leftJoinAs t a on`, `.crossJoin t`, `.groupBy [es]`, `.having cond`, `.orderBy e`, `.orderByDesc e`, `.limit n`, `.offset n`, `.page k size` |
 | expressions | `col "t.c"`, `int`, `real`, `str`, `blob`, `bool`, `null`, `val v`, numerals; `=.` `<>.` `<.` `<=.` `>.` `>=.` `~.` (LIKE) `&&.` `\|\|.` `+.` `-.` `*.` `/.` `++.` (concatenation); `isNull`, `isNotNull`, `isIn e [..]`, `notIn`, `between`, `not`, `allOf`, `anyOf`; `count`, `countAll`, `sum`, `avg`, `min`, `max`, `lower`, `upper`, `length`, `coalesce`, `fn name args`; `e.as "name"`; `raw "sql with ?" [values]` for the rest |
 | `insertInto t [(c, e)]`, `insertRows t cols rows` | INSERT; `.orIgnore`, `.upsert [keys]` (`ON CONFLICT … DO UPDATE` / MySQL `ON DUPLICATE KEY`), `.returning [cols]` |
-| `Sql.update t [(c, e)]`, `Sql.deleteFrom t` | UPDATE (`.set c e`) and DELETE, with `.filter cond` (without one: every row) |
+| `Sql.update t [(c, e)]`, `Sql.deleteFrom t` | UPDATE (`.set c e`) and DELETE, with `.where cond` (without one: every row) |
 | `Column.id`, `.integer`, `.text`, `.real`, `.blob`, `.bool`, `.any` | columns for `c.createTable`, with `.primaryKey`, `.notNull`, `.unique`, `.default v`, `.references t c`, `.referencesCascade t c`, `.check sql`; types and auto-numbered keys rendered per dialect |
 | `Sql.Conn` | `c.fetch q` (columns and rows), `c.fetchRows`, `c.fetchOne`, `c.fetchValue`, `c.fetchAs T q`, `c.execute q` (rows changed), `c.fetchInsert`, `c.insert t x`, `c.insertRow t key x` (the new key), `c.updateRow t x cond`, `c.createTable`, `c.dropTable`, `c.transaction body`, `c.exec script`, `c.close`, `c.dialect` |
 | `Row` | `r.get? c`, `r.int? c`, `r.real? c`, `r.text? c`; for `FromRow`: `r.int c`, `r.nat c`, `r.real c`, `r.text c`, `r.bool c`, `r.opt c Row.text` (NULL as `none`); errors say whether the column is missing or of another type |
@@ -212,11 +212,11 @@ then the detail in parentheses (`duplicate key value violates unique constraint 
 already exists.)`). MySQL is a dialect only for now (the SQL renders; there is no MySQL
 connection yet). SQLite connections opened by `Database.connect` enforce foreign keys, and every SQLite connection
 treats `"x"` strictly as an identifier, so a misspelt column is an error (`no such column: "nope"`) rather than a
-string. Note that `|>.where` does not parse in Lee (a keyword), so the method is `filter`; `(q).where c` works too.
+string.
 
 `examples/Shop.lee` runs the same shop (tables, structures, a transaction, joins, aggregates, `HAVING`) on whatever
-URL it is given: `lee run examples/Shop.lee`, `lee run examples/Shop.lee sqlite:build/shop.db`,
-`lee run examples/Shop.lee postgresql://me@localhost/shop`.
+URL it is given: `lee run examples/Shop.lee`, `lee run examples/Shop.lee -- sqlite:build/shop.db`,
+`lee run examples/Shop.lee -- postgresql://me@localhost/shop`.
 
 ## How it works
 
@@ -280,7 +280,7 @@ The same files also build natively (`lee build -o build/Basic tests/Basic.lee &&
 
 [doc/lee-requests.md](doc/lee-requests.md) lists what leedb asked of Lee. The first four were resolved in Lee 2.13.0
 (byte arrays over `@[extern_c]`, link flags in `[ffi] run`, `«…»` names, optional `[ffi]`), and leedb uses them.
-Open: `|>.where` with a keyword method name (#5), and `lee run FILE -- ARGS` passing `--` to `main` (#6).
+The next two, `q |>.where c` (#5) and `lee run FILE -- ARGS` without the `--` (#6), were resolved in Lee 2.14.0.
 
 ## License
 

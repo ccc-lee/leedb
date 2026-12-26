@@ -39,7 +39,7 @@ def check {α : Type} [Inhabited α] (r : IO (Except IO.Error α)) : IO α := do
   IO.ofExcept (← r)
 
 def main (args : List String) : IO Unit := do
-  let url := (args.dropWhile (· == "--")).headD ""
+  let url := args.headD ""
   -- No server there: one line saying why.
   match ← Database.connect "postgresql://leedb@127.0.0.1:1/x" with
   | .ok _ => IO.println "connected?"
@@ -90,7 +90,7 @@ def main (args : List String) : IO Unit := do
     IO.println s!"inserted {u.name} as {id}"
   for (uid, total) in [(1, 10.5), (1, 20.0), (3, 7.25), (3, 1.0), (3, 2.0), (4, 99.0)] do
     let _ ← check (c.execute (insertInto "orders" [("user_id", int uid), ("total", real total)]))
-  let adults ← check (c.fetchAs User (Sql.from "users" |>.filter (col "age" >=. 18) |>.orderBy (col "age")))
+  let adults ← check (c.fetchAs User (Sql.from "users" |>.where (col "age" >=. 18) |>.orderBy (col "age")))
   for u in adults do IO.println u.show
   let q := Sql.from "users"
     |>.select [col "users.name", (count (col "orders.id")).as "n", (sum (col "orders.total")).as "spent"]
@@ -103,25 +103,25 @@ def main (args : List String) : IO Unit := do
     IO.println s!"{(r.text? "name").getD "?"} {r.int? "n"} {r.real? "spent"}"
   IO.println s!"count {← check (c.fetchValue (Sql.from "users" |>.select [countAll]))}"
   IO.println s!"max age {← check (c.fetchValue (Sql.from "users" |>.select [max (col "age")]))}"
-  IO.println s!"like {(← check (c.fetchRows (Sql.from "users" |>.filter (col "name" ~. str "%陳%")))).length}"
-  IO.println s!"in {(← check (c.fetchRows (Sql.from "users" |>.filter (isIn (col "name") [str "Ann", str "Dee"])))).length}"
+  IO.println s!"like {(← check (c.fetchRows (Sql.from "users" |>.where (col "name" ~. str "%陳%")))).length}"
+  IO.println s!"in {(← check (c.fetchRows (Sql.from "users" |>.where (isIn (col "name") [str "Ann", str "Dee"])))).length}"
   let page ← check (c.fetchRows (Sql.from "users" |>.select [col "name"] |>.orderBy (col "id") |>.page 1 2))
   IO.println s!"page {page.map (·.text? "name")}"
   let skip ← check (c.fetchRows (Sql.from "users" |>.select [col "name"] |>.orderBy (col "id") |>.offset 3))
   IO.println s!"offset {skip.map (·.text? "name")}"
-  IO.println s!"updated {← check (c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.filter (col "vip" =. bool true)))}"
+  IO.println s!"updated {← check (c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.where (col "vip" =. bool true)))}"
   IO.println s!"updated {← check (c.updateRow "users" (⟨0, "Bob", 18, 3.5, true, some "grown"⟩ : User) (col "name" =. str "Bob"))}"
-  let bob ← check (c.fetchAs User (Sql.from "users" |>.filter (col "name" =. str "Bob")))
+  let bob ← check (c.fetchAs User (Sql.from "users" |>.where (col "name" =. str "Bob")))
   IO.println s!"bob {bob.map User.show}"
   let up := (insertInto "users" [("name", str "Dee"), ("age", int 26)]).upsert ["name"]
   IO.println s!"upsert {← check (c.execute up)}"
   IO.println s!"ignore {← check (c.execute ((insertInto "users" [("name", str "Ann"), ("age", int 1)]).orIgnore))}"
-  IO.println s!"dee {(← check (c.fetchOne (Sql.from "users" |>.filter (col "name" =. str "Dee")))).map (·.int? "age")}"
+  IO.println s!"dee {(← check (c.fetchOne (Sql.from "users" |>.where (col "name" =. str "Dee")))).map (·.int? "age")}"
   say (← c.transaction (do
     let _ ← c.execute (Sql.deleteFrom "orders")
     c.execute (insertInto "users" [("name", str "Ann"), ("age", int 2)])))
   IO.println s!"orders {← check (c.fetchValue (Sql.from "orders" |>.select [countAll]))}"
-  IO.println s!"deleted {← check (c.execute (Sql.deleteFrom "users" |>.filter (col "name" =. str "Dee")))}"
+  IO.println s!"deleted {← check (c.execute (Sql.deleteFrom "users" |>.where (col "name" =. str "Dee")))}"
   IO.println s!"orders {← check (c.fetchValue (Sql.from "orders" |>.select [countAll]))}"
   say (← c.fetch (Sql.from "users" |>.select [col "nope"]))
   say (← c.execute (insertInto "orders" [("user_id", int 42), ("total", real 1.0)]))

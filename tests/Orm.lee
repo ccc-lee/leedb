@@ -56,7 +56,7 @@ def main : IO Unit := do
   for (uid, total) in [(1, 10.5), (1, 20.0), (3, 7.25), (3, 1.0), (3, 2.0), (4, 99.0)] do
     let _ ← check (c.execute (insertInto "orders" [("user_id", int uid), ("total", real total)]))
   -- Read them back as structures.
-  let adults ← check (c.fetchAs User (Sql.from "users" |>.filter (col "age" >=. 18) |>.orderBy (col "age")))
+  let adults ← check (c.fetchAs User (Sql.from "users" |>.where (col "age" >=. 18) |>.orderBy (col "age")))
   for u in adults do IO.println u.show
   -- Joins, aggregates, HAVING, ORDER BY, LIMIT.
   let q := Sql.from "users"
@@ -71,31 +71,31 @@ def main : IO Unit := do
   IO.println s!"count {← check (c.fetchValue (Sql.from "users" |>.select [countAll]))}"
   IO.println s!"max age {← check (c.fetchValue (Sql.from "users" |>.select [max (col "age")]))}"
   IO.println s!"like {(← check (c.fetchRows (Sql.from "users" |>.filter (col "name" ~. str "%陳%")))).length}"
-  IO.println s!"in {(← check (c.fetchRows (Sql.from "users" |>.filter (isIn (col "name") [str "Ann", str "Dee"])))).length}"
-  match ← c.fetchOne (Sql.from "users" |>.filter (col "note" =. str "it's 中文")) with
+  IO.println s!"in {(← check (c.fetchRows (Sql.from "users" |>.where (isIn (col "name") [str "Ann", str "Dee"])))).length}"
+  match ← c.fetchOne (Sql.from "users" |>.where (col "note" =. str "it's 中文")) with
   | .ok (some r) => IO.println s!"one {r.text? "name"}"
   | _ => IO.println "unexpected"
-  match ← c.fetchOne (Sql.from "users" |>.filter (col "id" =. 99)) with
+  match ← c.fetchOne (Sql.from "users" |>.where (col "id" =. 99)) with
   | .ok none => IO.println "none"
   | _ => IO.println "unexpected"
   let page ← check (c.fetchRows (Sql.from "users" |>.select [col "name"] |>.orderBy (col "id") |>.page 1 2))
   IO.println s!"page {page.map (·.text? "name")}"
   -- Update and delete.
-  IO.println s!"updated {← check (c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.filter (col "vip" =. bool true)))}"
+  IO.println s!"updated {← check (c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.where (col "vip" =. bool true)))}"
   IO.println s!"updated {← check (c.updateRow "users" (⟨0, "Bob", 18, 3.5, true, some "grown"⟩ : User) (col "name" =. str "Bob"))}"
-  let bob ← check (c.fetchAs User (Sql.from "users" |>.filter (col "name" =. str "Bob")))
+  let bob ← check (c.fetchAs User (Sql.from "users" |>.where (col "name" =. str "Bob")))
   IO.println s!"bob {bob.map User.show}"
   -- Upsert and insert-or-ignore.
   let up := (insertInto "users" [("name", str "Dee"), ("age", int 26)]).upsert ["name"]
   IO.println s!"upsert {← check (c.execute up)}"
   IO.println s!"ignore {← check (c.execute ((insertInto "users" [("name", str "Ann"), ("age", int 1)]).orIgnore))}"
-  IO.println s!"dee {(← check (c.fetchOne (Sql.from "users" |>.filter (col "name" =. str "Dee")))).map (·.int? "age")}"
+  IO.println s!"dee {(← check (c.fetchOne (Sql.from "users" |>.where (col "name" =. str "Dee")))).map (·.int? "age")}"
   -- A transaction that fails is rolled back.
   say (← c.transaction (do
     let _ ← c.execute (Sql.deleteFrom "orders")
     c.execute (insertInto "users" [("name", str "Ann"), ("age", int 2)])))
   IO.println s!"orders {← check (c.fetchValue (Sql.from "orders" |>.select [countAll]))}"
-  IO.println s!"deleted {← check (c.execute (Sql.deleteFrom "users" |>.filter (col "name" =. str "Dee")))}"
+  IO.println s!"deleted {← check (c.execute (Sql.deleteFrom "users" |>.where (col "name" =. str "Dee")))}"
   IO.println s!"orders {← check (c.fetchValue (Sql.from "orders" |>.select [countAll]))}"
   -- Errors carry the database's message; mapping errors name the column.
   say (← c.fetch (Sql.from "users" |>.select [col "nope"]))
