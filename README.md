@@ -205,8 +205,11 @@ SELECT `name` FROM `users` WHERE (`age` >= ?) LIMIT ? OFFSET ?        -- MySQL
 
 Backends: SQLite is built in. PostgreSQL needs libpq at run time only (macOS `brew install libpq`, Debian/Ubuntu
 `apt install libpq5`, or `LEEDB_LIBPQ=/path/to/libpq`): leedb compiles and links without it, and connecting reports
-when it is missing. PostgreSQL values: bool and integers come back as `.int`, `real`/`double`/`numeric` as `.real`,
-`bytea` as `.blob`, everything else as `.text`. MySQL is a dialect only for now (the SQL renders; there is no MySQL
+when it is missing. PostgreSQL values: bool and integers come back as `.int`, `real`/`double` as `.real`, `numeric` as
+`.int` when it is a whole number that fits 64 bits (so `sum` and `count` give integers on both backends) and `.real`
+otherwise, `bytea` as `.blob`, everything else as `.text`. PostgreSQL errors are one line, like SQLite's: the message,
+then the detail in parentheses (`duplicate key value violates unique constraint "users_name_key" (Key (name)=(Ann)
+already exists.)`). MySQL is a dialect only for now (the SQL renders; there is no MySQL
 connection yet). SQLite connections opened by `Database.connect` enforce foreign keys, and every SQLite connection
 treats `"x"` strictly as an identifier, so a misspelt column is an error (`no such column: "nope"`) rather than a
 string. Note that `|>.where` does not parse in Lee (a keyword), so the method is `filter`; `(q).where c` works too.
@@ -263,6 +266,13 @@ lee test
 - `tests/FullText.lee`: English and Chinese documents; case, any/every word, CJK phrases, fields, exact strings,
   integer ranges (negative too), negation, phrases, counts, offsets, multi-valued fields, ranking, snippets, deletes,
   commit and rollback, error messages, an index on disk closed and reopened.
+
+`pgtest/Pg.lee` tests the PostgreSQL backend against a real server; `lee test` leaves it out, since it needs one.
+`sh pgtest/run.sh` creates a throwaway cluster in `build/pgdata` on port 54329 (PostgreSQL's `initdb` and `pg_ctl` on
+`PATH`, or Homebrew's `postgresql@18`), runs the test with `lee run` and as a `lee build` executable, and stops the
+server; with `LEEDB_PG_URL=postgresql://…` it uses that database instead. It covers values of every kind (64-bit
+limits, subnormal reals, Chinese and emoji, binary `bytea`, NULL), `numeric`, error messages, and the same builder and
+mapping run as `tests/Orm.lee`, whose results it matches.
 
 The same files also build natively (`lee build -o build/Basic tests/Basic.lee && ./build/Basic`) and print the same.
 

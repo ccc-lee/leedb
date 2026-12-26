@@ -1,0 +1,173 @@
+-- The PostgreSQL backend: raw connection, values of every kind, and the query
+-- builder and mapping end to end. Run by pgtest/run.sh with the URL as argument.
+
+import Database
+
+open Sql
+
+structure User where
+  id : Int
+  name : String
+  age : Nat
+  score : Float
+  vip : Bool
+  note : Option String
+
+instance : FromRow User where
+  fromRow r := do
+    let id ← r.int "id"
+    let name ← r.text "name"
+    let age ← r.nat "age"
+    let score ← r.real "score"
+    let vip ← r.bool "vip"
+    let note ← r.opt "note" Row.text
+    return ⟨id, name, age, score, vip, note⟩
+
+instance : ToRow User where
+  toRow u := [("name", .text u.name), ("age", .int (Int.ofNat u.age)), ("score", .real u.score),
+              ("vip", .int (if u.vip then 1 else 0)),
+              ("note", match u.note with | some s => .text s | none => .null)]
+
+def User.show (u : User) : String := s!"{u.id} {u.name} {u.age} {u.score} {u.vip} {u.note}"
+
+def say {α : Type} (r : Except IO.Error α) : IO Unit :=
+  match r with
+  | .ok _ => IO.println "ok"
+  | .error e => IO.println s!"error: {e}"
+
+def check {α : Type} [Inhabited α] (r : IO (Except IO.Error α)) : IO α := do
+  IO.ofExcept (← r)
+
+def main (args : List String) : IO Unit := do
+  let url := (args.dropWhile (· == "--")).headD ""
+  -- No server there: one line saying why.
+  match ← Database.connect "postgresql://leedb@127.0.0.1:1/x" with
+  | .ok _ => IO.println "connected?"
+  | .error e => IO.println s!"no server: {(toString e).startsWith "connection to server at \"127.0.0.1\", port 1 failed: Connection refused Is the server running"} {(toString e).contains '\n'}"
+  -- The raw connection: $n parameters, values of every kind.
+  let p ← check (Postgres.connect url)
+  check (p.exec "DROP TABLE IF EXISTS v; CREATE TABLE v (id SERIAL PRIMARY KEY, i BIGINT, r DOUBLE PRECISION, t TEXT, b BYTEA, f BOOLEAN)")
+  let vals : List (List Sql.Value) :=
+    [[.int 0, .real 0.1, .text "", .blob #[], .text "true"],
+     [.int (-9223372036854775808), .real (-2.5e300), .text "it's \"quoted\"", .blob #[0, 1, 127, 128, 255], .text "false"],
+     [.int 9223372036854775807, .real 1e-310, .text "中文 ünïcode 😀", .blob #[10, 0, 13], .null],
+     [.null, .null, .null, .null, .null]]
+  for vs in vals do
+    let n ← check (p.run "INSERT INTO v (i, r, t, b, f) VALUES ($1, $2, $3, $4, $5)" vs)
+    unless n == 1 do IO.println "changes?"
+  let r ← check (p.query "SELECT i, r, t, b, f FROM v ORDER BY id" [])
+  IO.println (", ".intercalate r.columns.toList)
+  for row in r.rows do
+    IO.println (" | ".intercalate (row.toList.map toString))
+  let back := r.rows.toList.map (fun row => (row.toList.take 4))
+  IO.println s!"round trip: {back == vals.map (·.take 4)}"
+  let agg ← check (p.query "SELECT count(*) AS n, avg(i::numeric) AS a, sum(r) AS s, now() IS NOT NULL AS t FROM v WHERE i = $1" [.int 0])
+  IO.println s!"aggregates {agg.columns.toList} {(agg.rows.get! 0).toList.map toString}"
+  -- numeric: whole numbers come back as integers (as SQLite's sum), others as reals.
+  let num ← check (p.query "SELECT sum(i) AS s, 12345678901234567890::numeric AS big, (-9223372036854775808)::numeric AS lo, 2.50::numeric AS frac, 3::float8 AS f FROM (VALUES (2::bigint), (3)) t(i)" [])
+  IO.println s!"numeric {(num.rows.get! 0).toList.map repr}"
+  say (← p.query "SELEC 1" [])
+  say (← p.query "SELECT * FROM nosuch" [])
+  say (← p.run "INSERT INTO v (i) VALUES ($1)" [.text "not a number"])
+  say (← p.query "SELECT 1" [])
+  check (p.exec "DROP TABLE v")
+  p.close
+  -- The query builder and mapping, as in tests/Orm.lee.
+  let c ← check (Database.connect url)
+  IO.println s!"dialect {repr c.dialect}"
+  check (c.dropTable "orders")
+  check (c.dropTable "users")
+  check (c.createTable "users" [Column.id "id", (Column.text "name").notNull.unique,
+    (Column.integer "age").notNull, (Column.real "score").default (.real 0.0),
+    (Column.bool "vip").default (.int 0), Column.text "note"])
+  check (c.createTable "orders" [Column.id "id",
+    (Column.integer "user_id").notNull.referencesCascade "users" "id", (Column.real "total").notNull])
+  let people : List User :=
+    [⟨0, "Ann", 31, 4.5, true, some "first"⟩, ⟨0, "Bob", 17, 3.25, false, none⟩,
+     ⟨0, "Chen 陳", 45, 4.75, false, some "it's 中文"⟩, ⟨0, "Dee", 25, 2.0, true, none⟩]
+  for u in people do
+    let id ← check (c.insertRow "users" "id" u)
+    IO.println s!"inserted {u.name} as {id}"
+  for (uid, total) in [(1, 10.5), (1, 20.0), (3, 7.25), (3, 1.0), (3, 2.0), (4, 99.0)] do
+    let _ ← check (c.execute (insertInto "orders" [("user_id", int uid), ("total", real total)]))
+  let adults ← check (c.fetchAs User (Sql.from "users" |>.filter (col "age" >=. 18) |>.orderBy (col "age")))
+  for u in adults do IO.println u.show
+  let q := Sql.from "users"
+    |>.select [col "users.name", (count (col "orders.id")).as "n", (sum (col "orders.total")).as "spent"]
+    |>.leftJoin "orders" (col "orders.user_id" =. col "users.id")
+    |>.groupBy [col "users.id", col "users.name"]
+    |>.having (count (col "orders.id") >=. 1)
+    |>.orderByDesc (col "spent")
+  let rows ← check (c.fetchRows q)
+  for r in rows do
+    IO.println s!"{(r.text? "name").getD "?"} {r.int? "n"} {r.real? "spent"}"
+  IO.println s!"count {← check (c.fetchValue (Sql.from "users" |>.select [countAll]))}"
+  IO.println s!"max age {← check (c.fetchValue (Sql.from "users" |>.select [max (col "age")]))}"
+  IO.println s!"like {(← check (c.fetchRows (Sql.from "users" |>.filter (col "name" ~. str "%陳%")))).length}"
+  IO.println s!"in {(← check (c.fetchRows (Sql.from "users" |>.filter (isIn (col "name") [str "Ann", str "Dee"])))).length}"
+  let page ← check (c.fetchRows (Sql.from "users" |>.select [col "name"] |>.orderBy (col "id") |>.page 1 2))
+  IO.println s!"page {page.map (·.text? "name")}"
+  let skip ← check (c.fetchRows (Sql.from "users" |>.select [col "name"] |>.orderBy (col "id") |>.offset 3))
+  IO.println s!"offset {skip.map (·.text? "name")}"
+  IO.println s!"updated {← check (c.execute (Sql.update "users" [("age", col "age" +. 1)] |>.filter (col "vip" =. bool true)))}"
+  IO.println s!"updated {← check (c.updateRow "users" (⟨0, "Bob", 18, 3.5, true, some "grown"⟩ : User) (col "name" =. str "Bob"))}"
+  let bob ← check (c.fetchAs User (Sql.from "users" |>.filter (col "name" =. str "Bob")))
+  IO.println s!"bob {bob.map User.show}"
+  let up := (insertInto "users" [("name", str "Dee"), ("age", int 26)]).upsert ["name"]
+  IO.println s!"upsert {← check (c.execute up)}"
+  IO.println s!"ignore {← check (c.execute ((insertInto "users" [("name", str "Ann"), ("age", int 1)]).orIgnore))}"
+  IO.println s!"dee {(← check (c.fetchOne (Sql.from "users" |>.filter (col "name" =. str "Dee")))).map (·.int? "age")}"
+  say (← c.transaction (do
+    let _ ← c.execute (Sql.deleteFrom "orders")
+    c.execute (insertInto "users" [("name", str "Ann"), ("age", int 2)])))
+  IO.println s!"orders {← check (c.fetchValue (Sql.from "orders" |>.select [countAll]))}"
+  IO.println s!"deleted {← check (c.execute (Sql.deleteFrom "users" |>.filter (col "name" =. str "Dee")))}"
+  IO.println s!"orders {← check (c.fetchValue (Sql.from "orders" |>.select [countAll]))}"
+  say (← c.fetch (Sql.from "users" |>.select [col "nope"]))
+  say (← c.execute (insertInto "orders" [("user_id", int 42), ("total", real 1.0)]))
+  check (c.dropTable "orders")
+  check (c.dropTable "users")
+  c.close
+
+-- expect: no server: true false
+-- expect: i, r, t, b, f
+-- expect: 0 | 0.1 |  | x'' | 1
+-- expect: -9223372036854775808 | -2.5e300 | it's "quoted" | x'00017f80ff' | 0
+-- expect: 9223372036854775807 | 1e-310 | 中文 ünïcode 😀 | x'0a000d' | NULL
+-- expect: NULL | NULL | NULL | NULL | NULL
+-- expect: round trip: true
+-- expect: aggregates [n, a, s, t] [1, 0.0, 0.1, 1]
+-- expect: numeric [Sqlite.Value.int 5, Sqlite.Value.real 12345678901234567000.0, Sqlite.Value.int -9223372036854775808, Sqlite.Value.real 2.5, Sqlite.Value.real 3.0]
+-- expect: error: syntax error at or near "SELEC"
+-- expect: error: relation "nosuch" does not exist
+-- expect: error: invalid input syntax for type bigint: "not a number"
+-- expect: ok
+-- expect: dialect Sql.Dialect.postgres
+-- expect: inserted Ann as 1
+-- expect: inserted Bob as 2
+-- expect: inserted Chen 陳 as 3
+-- expect: inserted Dee as 4
+-- expect: 4 Dee 25 2.0 true none
+-- expect: 1 Ann 31 4.5 true (some first)
+-- expect: 3 Chen 陳 45 4.75 false (some it's 中文)
+-- expect: Dee (some 1) (some 99.0)
+-- expect: Ann (some 2) (some 30.5)
+-- expect: Chen 陳 (some 3) (some 10.25)
+-- expect: count 4
+-- expect: max age 45
+-- expect: like 1
+-- expect: in 2
+-- expect: page [(some Chen 陳), (some Dee)]
+-- expect: offset [(some Dee)]
+-- expect: updated 2
+-- expect: updated 1
+-- expect: bob [2 Bob 18 3.5 true (some grown)]
+-- expect: upsert 1
+-- expect: ignore 0
+-- expect: dee (some (some 26))
+-- expect: error: duplicate key value violates unique constraint "users_name_key" (Key (name)=(Ann) already exists.)
+-- expect: orders 6
+-- expect: deleted 1
+-- expect: orders 5
+-- expect: error: column "nope" does not exist
+-- expect: error: insert or update on table "orders" violates foreign key constraint "orders_user_id_fkey" (Key (user_id)=(42) is not present in table "users".)

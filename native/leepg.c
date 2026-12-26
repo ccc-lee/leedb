@@ -43,6 +43,7 @@ typedef void (*PQnoticeProcessor)(void *arg, const char *message);
                                  const int *, int))                           \
     X(int, PQresultStatus, (const PGresult *))                                \
     X(char *, PQresultErrorMessage, (const PGresult *))                       \
+    X(char *, PQresultErrorField, (const PGresult *, int))                    \
     X(int, PQntuples, (const PGresult *))                                     \
     X(int, PQnfields, (const PGresult *))                                     \
     X(char *, PQfname, (const PGresult *, int))                               \
@@ -68,6 +69,17 @@ static void set_error(const char *msg) {
     /* libpq messages end with a newline: drop it. */
     size_t n = strlen(last_error);
     while (n && (last_error[n - 1] == '\n' || last_error[n - 1] == ' ')) last_error[--n] = 0;
+    /* One line: "\n\t" (a continuation) becomes " ", another "\n" "; ". */
+    char *out = malloc(2 * n + 1), *o = out;
+    if (!out) return;
+    for (const char *q = last_error; *q; q++) {
+        if (*q == '\n' && q[1] == '\t') { *o++ = ' '; q++; }
+        else if (*q == '\n') { *o++ = ';'; *o++ = ' '; }
+        else *o++ = *q;
+    }
+    *o = 0;
+    free(last_error);
+    last_error = out;
 }
 static void clear_error(void) {
     if (last_error) last_error[0] = 0;
@@ -209,8 +221,23 @@ static PGresult *checked(PGconn *c, PGresult *r) {
     }
     int st = pq.PQresultStatus(r);
     if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
-        const char *m = pq.PQresultErrorMessage(r);
-        set_error(m && *m ? m : "the statement failed (an empty query?)");
+        /* One line, as SQLite's: the primary message, then the detail
+         * ("Key (name)=(Ann) already exists.") if any; not the LINE/HINT
+         * lines of PQresultErrorMessage. */
+        const char *m = pq.PQresultErrorField(r, 'M'); /* PG_DIAG_MESSAGE_PRIMARY */
+        const char *d = pq.PQresultErrorField(r, 'D'); /* PG_DIAG_MESSAGE_DETAIL */
+        if (!m || !*m) m = pq.PQresultErrorMessage(r);
+        if (!m || !*m) {
+            set_error("the statement failed (an empty query?)");
+        } else if (d && *d) {
+            size_t n = strlen(m) + strlen(d) + 4;
+            char *buf = malloc(n);
+            if (buf) snprintf(buf, n, "%s (%s)", m, d);
+            set_error(buf ? buf : m);
+            free(buf);
+        } else {
+            set_error(m);
+        }
         pq.PQclear(r);
         return NULL;
     }
@@ -262,7 +289,17 @@ uint64_t leepg_kind(uint64_t res, uint64_t r, uint64_t c) {
     if (pq.PQgetisnull(RES, (int)r, (int)c)) return 0;
     switch (pq.PQftype(RES, (int)c)) {
     case 16: case 20: case 21: case 23: case 26: return 1; /* bool, int8, int2, int4, oid */
-    case 700: case 701: case 1700: return 2;              /* float4, float8, numeric */
+    case 700: case 701: return 2;                          /* float4, float8 */
+    case 1700: {                                           /* numeric: */
+        /* a whole number that fits 64 bits (sum, count over bigint) is an
+         * integer, exactly as SQLite gives it; anything else a real. */
+        const char *s = pq.PQgetvalue(RES, (int)r, (int)c);
+        const char *q = (*s == '-') ? s + 1 : s;
+        size_t len = strlen(q);
+        if (len == 0 || len > 19 || q[strspn(q, "0123456789")]) return 2;
+        if (len == 19 && strcmp(q, *s == '-' ? "9223372036854775808" : "9223372036854775807") > 0) return 2;
+        return 1;
+    }
     case 17: return 4;                                     /* bytea */
     default: return 3;
     }

@@ -198,7 +198,9 @@ SELECT `name` FROM `users` WHERE (`age` >= ?) LIMIT ? OFFSET ?        -- MySQL
 
 後端：SQLite 內建。PostgreSQL 只在執行時需要 libpq（macOS `brew install libpq`、Debian/Ubuntu `apt install libpq5`，或
 `LEEDB_LIBPQ=/path/to/libpq`）：沒有它 leedb 照樣能編譯、連結，連線時才會回報缺少。PostgreSQL 的值：bool 與整數取回為
-`.int`，`real`／`double`／`numeric` 為 `.real`，`bytea` 為 `.blob`，其餘為 `.text`。MySQL 目前只有方言（能產生 SQL，還沒有
+`.int`，`real`／`double` 為 `.real`；`numeric` 若是 64 位元放得下的整數則為 `.int`（所以 `sum`、`count` 在兩種後端都是整數），
+否則為 `.real`；`bytea` 為 `.blob`，其餘為 `.text`。PostgreSQL 的錯誤訊息和 SQLite 一樣是一行：訊息本身，括號內附上細節
+（`duplicate key value violates unique constraint "users_name_key" (Key (name)=(Ann) already exists.)`）。MySQL 目前只有方言（能產生 SQL，還沒有
 MySQL 連線）。`Database.connect` 開的 SQLite 連線會強制外鍵；所有 SQLite 連線都把 `"x"` 嚴格當成識別字，拼錯的欄位會報錯
 （`no such column: "nope"`），而不是變成字串。另外 Lee 的 `|>.where` 無法解析（關鍵字），所以方法叫 `filter`；`(q).where c`
 也可以。
@@ -249,6 +251,12 @@ lee test
   失敗而 rollback 的交易、`ON DELETE CASCADE`、外鍵與未知欄位錯誤、對映錯誤、未知的 URL。
 - `tests/FullText.lee`：中英文文件；大小寫、任一詞／每個詞、CJK 片語、欄位、完整字串、整數範圍（含負數）、排除、片語、
   計數、offset、多值欄位、排序、摘要、刪除、commit 與 rollback、錯誤訊息、磁碟上的索引關閉後重新開啟。
+
+`pgtest/Pg.lee` 對真正的伺服器測試 PostgreSQL 後端；它需要伺服器，所以 `lee test` 不跑它。`sh pgtest/run.sh` 會在
+`build/pgdata` 建一個用完即丟的資料庫叢集（埠號 54329；需要 `PATH` 上有 PostgreSQL 的 `initdb` 與 `pg_ctl`，或 Homebrew 的
+`postgresql@18`），以 `lee run` 與 `lee build` 的執行檔各跑一次，再關掉伺服器；設了 `LEEDB_PG_URL=postgresql://…` 則改用那個
+資料庫。內容涵蓋各種值（64 位元上下限、次正規實數、中文與 emoji、二進位 `bytea`、NULL）、`numeric`、錯誤訊息，以及與
+`tests/Orm.lee` 相同的建構器與對映流程，結果也與它一致。
 
 同樣的檔案也能編成原生程式（`lee build -o build/Basic tests/Basic.lee && ./build/Basic`），輸出相同。
 
