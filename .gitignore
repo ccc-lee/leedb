@@ -25,3 +25,5 @@ rustc-ice-*.txt
 
 # Lee
 build/
+# leefts build outputs (sh native/build.sh)
+native/lib/

@@ -1,0 +1,44 @@
+-- A search engine over this repository's Markdown files: every paragraph is a
+-- document; queries in English and Chinese print the best hits with snippets.
+-- Run from the repository root:
+--   lee run examples/DocSearch.lee
+--   lee build -o build/DocSearch examples/DocSearch.lee && ./build/DocSearch
+
+import Search
+
+def files : List String := ["README.md", "README.tw.md", "doc/lee-requests.md"]
+
+def check {α : Type} [Inhabited α] (r : IO (Except IO.Error α)) : IO α := do
+  IO.ofExcept (← r)
+
+/-- The paragraphs of a text: runs of lines between blank lines. -/
+def paragraphs (s : String) : List String :=
+  let step := fun (acc : List String × List String) (l : String) =>
+    if l.trim == "" then
+      (if acc.2.isEmpty then acc.1 else acc.1 ++ ["\n".intercalate acc.2], [])
+    else (acc.1, acc.2 ++ [l])
+  let (ps, cur) := s.lines.foldl step ([], [])
+  if cur.isEmpty then ps else ps ++ ["\n".intercalate cur]
+
+def main : IO Unit := do
+  let idx ← check (Search.create ""
+    [.string "file", .int "para", .text "body"])
+  let mut n := 0
+  for f in files do
+    let text ← check (IO.FS.readFile f)
+    let ps := paragraphs text
+    for (p, i) in ps.zip (List.range ps.length) do
+      check (idx.add [("file", .text f), ("para", .int (Int.ofNat (i + 1))), ("body", .text p)])
+      n := n + 1
+  check idx.commit
+  IO.println s!"indexed {n} paragraphs of {files.length} files ({← Search.version})"
+  for q in ["dlopen", "全文檢索", "blob OR 位元組", "\"lee build\" AND native", "+file:README.tw.md +交易"] do
+    IO.println ""
+    let total ← check (idx.count q)
+    IO.println s!"? {q}   ({total} matches)"
+    let hits ← check (idx.searchSnippets q 3 "body")
+    for h in hits do
+      let loc := s!"{(h.text? "file").getD ""}:{(h.int? "para").getD 0}"
+      let snip := Search.plainSnippet h.snippet "[" "]"
+      IO.println s!"  {loc}  {snip}"
+  idx.close

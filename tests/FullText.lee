@@ -1,0 +1,147 @@
+-- Full-text search: English and Chinese documents, phrases, fields, ranges,
+-- snippets, deletes, commits and rollbacks, errors, an index on disk.
+
+import Search
+
+def docs : List Search.Doc :=
+  [ [("id", .text "a1"), ("title", .text "Lee: a dependently typed language"),
+     ("body", .text "Proofs and programs in one language. Lee compiles to C."), ("year", .int 2026),
+     ("rating", .real 4.5), ("tag", .text "lang"), ("tag", .text "proof")],
+    [("id", .text "a2"), ("title", .text "全文檢索引擎"),
+     ("body", .text "tantivy 是以 Rust 寫成的全文檢索函式庫，類似 Lucene。"), ("year", .int 2019),
+     ("rating", .real 4.8), ("tag", .text "search")],
+    [("id", .text "a3"), ("title", .text "SQLite in Lee"),
+     ("body", .text "A database library: tables, queries and full text search."), ("year", .int 2026),
+     ("rating", .real 3.9), ("tag", .text "db")],
+    [("id", .text "a4"), ("title", .text "檢查程式的證明"),
+     ("body", .text "定理證明器檢查每一個證明。The kernel checks proofs."), ("year", .int (-5)),
+     ("rating", .real 4.1), ("tag", .text "proof")] ]
+
+def fields : List Search.Field :=
+  [.string "id", .text "title", .text "body", .int "year", .real "rating", .string "tag"]
+
+def ids (r : Except IO.Error (List Search.Hit)) : String :=
+  match r with
+  | .ok hs => "[" ++ ", ".intercalate (hs.map (fun h => (h.text? "id").getD "?")) ++ "]"
+  | .error e => s!"error: {e}"
+
+def main : IO Unit := do
+  IO.println s!"tantivy {(← Search.version).startsWith "tantivy v0."}"
+  let idx ← IO.ofExcept (← Search.create "" fields)
+  IO.ofExcept (← idx.addAll docs)
+  IO.println s!"before commit {← idx.numDocs}"
+  IO.ofExcept (← idx.commit)
+  IO.println s!"after commit {← idx.numDocs}"
+  -- Words, case-insensitive; any word may match, all must with searchAll.
+  IO.println (ids (← idx.search "LEE" 10))
+  IO.println (ids (← idx.search "proofs database" 10))
+  IO.println (ids (← idx.searchAll "proofs language" 10))
+  -- Chinese: single characters, several characters as a phrase.
+  IO.println (ids (← idx.search "檢索" 10))
+  IO.println (ids (← idx.search "證明" 10))
+  IO.println (ids (← idx.search "索檢" 10))
+  -- Fields, exact strings, integer ranges, negation, phrases.
+  IO.println (ids (← idx.search "title:lee" 10))
+  IO.println (ids (← idx.search "tag:proof" 10))
+  IO.println (ids (← idx.search "year:[2020 TO 2030]" 10))
+  IO.println (ids (← idx.search "year:-5" 10))
+  IO.println (ids (← idx.search "proofs -kernel" 10))
+  IO.println (ids (← idx.search "\"full text search\"" 10))
+  IO.println (ids (← idx.search "\"text full search\"" 10))
+  -- Counting, limits and offsets.
+  IO.println s!"count {← IO.ofExcept (← idx.count "lee OR 證明")}"
+  IO.println (ids (← idx.run { Search.Query.of "lee OR 證明" 1 with offset := 1 }))
+  -- Every stored field comes back, multi-valued ones too; scores rank.
+  match ← idx.search "dependently" 1 with
+  | .ok [h] =>
+    IO.println s!"score>0 {decide (h.score > 0.0)} year {h.int? "year"} rating {h.get? "rating"}"
+    IO.println s!"tags {(h.getAll "tag").map toString}"
+  | _ => IO.println "unexpected"
+  match ← idx.search "proofs" 10 with
+  | .ok hs => IO.println s!"ranked {hs.map (·.score) == (hs.map (·.score)).mergeSort (fun a b => decide (b ≤ a))}"
+  | .error e => IO.println s!"error: {e}"
+  -- Snippets mark the matches.
+  match ← idx.searchSnippets "Rust 檢索" 1 "body" with
+  | .ok [h] => IO.println h.snippet
+  | _ => IO.println "unexpected"
+  -- Deletes by exact string and by integer; rollback drops changes.
+  IO.ofExcept (← idx.delete "id" (.text "a3"))
+  IO.ofExcept (← idx.commit)
+  IO.println s!"after delete {← idx.numDocs} {ids (← idx.search "database" 10)}"
+  IO.ofExcept (← idx.delete "year" (.int 2019))
+  IO.ofExcept (← idx.rollback)
+  IO.ofExcept (← idx.commit)
+  IO.println s!"after rollback {← idx.numDocs}"
+  IO.ofExcept (← idx.delete "year" (.int (-5)))
+  IO.ofExcept (← idx.commit)
+  IO.println s!"after delete {← idx.numDocs}"
+  -- Errors.
+  IO.println (ids (← idx.search "title:(unclosed" 10))
+  IO.println (ids (← idx.search "nofield:x" 10))
+  match ← idx.add [("nofield", .text "x")] with
+  | .ok _ => IO.println "unexpected"
+  | .error e => IO.println s!"error: {e}"
+  match ← idx.add [("year", .text "x")] with
+  | .ok _ => IO.println "unexpected"
+  | .error e => IO.println s!"error: {e}"
+  match ← Search.create "" [.text "a", .int "a"] with
+  | .ok _ => IO.println "unexpected"
+  | .error e => IO.println s!"error: {e}"
+  idx.close
+  -- On disk: create, close, reopen with the stored schema.
+  let dir := "build/test-search-index"
+  let _ ← IO.FS.removeAll dir
+  let d ← IO.ofExcept (← Search.create dir fields)
+  IO.ofExcept (← d.addAll docs)
+  IO.ofExcept (← d.commit)
+  d.close
+  match ← Search.create dir fields with
+  | .ok _ => IO.println "unexpected"
+  | .error _ => IO.println "create again: error"
+  let d ← IO.ofExcept (← Search.openDir dir)
+  IO.println s!"reopened {← d.numDocs} {ids (← d.search "引擎" 10)}"
+  IO.println s!"fields {(← d.fields).map (·.1)}"
+  d.close
+  let d ← IO.ofExcept (← Search.openOrCreate dir fields)
+  IO.println s!"openOrCreate {← d.numDocs}"
+  d.close
+  let _ ← IO.FS.removeAll dir
+  IO.println (Search.plainSnippet "a &quot;<b>x</b>&quot; &amp; &lt;y&gt;" "[" "]")
+  IO.println "done"
+
+-- expect: tantivy true
+-- expect: before commit 0
+-- expect: after commit 4
+-- expect: [a1, a3]
+-- expect: [a3, a1, a4]
+-- expect: [a1]
+-- expect: [a2]
+-- expect: [a4]
+-- expect: []
+-- expect: [a3, a1]
+-- expect: [a4, a1]
+-- expect: [a1, a3]
+-- expect: [a4]
+-- expect: [a1]
+-- expect: [a3]
+-- expect: []
+-- expect: count 3
+-- expect: [a1]
+-- expect: score>0 true year (some 2026) rating (some 4.5)
+-- expect: tags [lang, proof]
+-- expect: ranked true
+-- expect: tantivy 是以 <b>Rust</b> 寫成的全文<b>檢索</b>函式庫，類似 Lucene
+-- expect: after delete 3 []
+-- expect: after rollback 3
+-- expect: after delete 2
+-- expect: error: Syntax Error: title:(unclosed
+-- expect: error: Field does not exist: 'nofield'
+-- expect: error: The field does not exist: 'nofield'
+-- expect: error: field `year` does not hold text
+-- expect: error: field name `a` is empty or used twice
+-- expect: create again: error
+-- expect: reopened 4 [a2]
+-- expect: fields [id, title, body, year, rating, tag]
+-- expect: openOrCreate 4
+-- expect: a "[x]" & <y>
+-- expect: done

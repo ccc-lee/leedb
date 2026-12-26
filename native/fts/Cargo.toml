@@ -1,0 +1,17 @@
+[package]
+name = "leefts"
+version = "0.1.0"
+edition = "2021"
+description = "C ABI over tantivy for Lee's @[extern_c] (leedb's Search module)"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+tantivy = "0.24"
+
+[profile.release]
+opt-level = 2
+codegen-units = 16
+panic = "abort"

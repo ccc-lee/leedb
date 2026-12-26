@@ -1,0 +1,378 @@
+/-!
+Full-text search for Lee, on [tantivy](https://github.com/quickwit-oss/tantivy)
+(Rust) through a C-ABI layer (`native/fts`, built by `sh native/build.sh`).
+`import Search` inside this package, `import leedb.Search` from a project
+that depends on leedb.
+
+```
+let idx ← IO.ofExcept (← Search.create "build/idx"
+  [.text "title", .text "body", .string "id", .int "year"])     -- "" : in memory
+IO.ofExcept (← idx.add [("id", .text "1"), ("title", .text "Lee 語言"),
+                        ("body", .text "依值型別的程式語言"), ("year", .int 2026)])
+IO.ofExcept (← idx.commit)
+let hits ← IO.ofExcept (← idx.search "型別 OR proof" 10)
+for h in hits do
+  IO.println s!"{h.score} {h.text? "title"}"
+idx.close
+```
+
+Queries use tantivy's query language: words (any may match: `a b`, all
+must: `+a +b` or `searchAll`), `"exact phrase"`, `field:word`, `AND`, `OR`,
+`NOT`/`-word`, `year:[2000 TO 2010]`, `word^2` (boost). Text fields use the `cjk` tokenizer unless
+another is named: words of letters and digits (lowercased) plus each Han,
+Kana or Hangul character on its own, so `全文檢索` finds the phrase
+`全文檢索` in Chinese text with no dictionary.
+
+Changes (`add`, `delete…`) become visible to searches, and durable, at
+`commit`. Every operation that can fail returns `Except IO.Error`, whose text
+is tantivy's message.
+-/
+
+import Std.Int
+
+namespace Search
+
+/-! ## The native layer (`native/fts/src/lib.rs`) -/
+
+namespace C
+
+@[extern_c "leefts_error"] opaque error : IO String
+@[extern_c "leefts_version"] opaque version : IO String
+@[extern_c "leefts_schema_new"] opaque schemaNew : IO Ptr
+@[extern_c "leefts_schema_text"] opaque schemaText (sb : Ptr) (name tokenizer : String) (flags : UInt64) : IO Bool
+@[extern_c "leefts_schema_i64"] opaque schemaI64 (sb : Ptr) (name : String) (flags : UInt64) : IO Bool
+@[extern_c "leefts_schema_f64"] opaque schemaF64 (sb : Ptr) (name : String) (flags : UInt64) : IO Bool
+@[extern_c "leefts_schema_free"] opaque schemaFree (sb : Ptr) : IO Unit
+@[extern_c "leefts_create"] opaque create (sb : Ptr) (dir : String) (mode : UInt64) : IO Ptr
+@[extern_c "leefts_open"] opaque openDir (dir : String) : IO Ptr
+@[extern_c "leefts_close"] opaque close (idx : Ptr) : IO Unit
+@[extern_c "leefts_field_count"] opaque fieldCount (idx : Ptr) : IO UInt64
+@[extern_c "leefts_field_name"] opaque fieldName (idx : Ptr) (i : UInt64) : IO String
+@[extern_c "leefts_field_kind"] opaque fieldKind (idx : Ptr) (i : UInt64) : IO UInt64
+@[extern_c "leefts_doc_new"] opaque docNew (idx : Ptr) : IO Ptr
+@[extern_c "leefts_doc_text"] opaque docText (d : Ptr) (name s : String) : IO Bool
+@[extern_c "leefts_doc_int"] opaque docInt (d : Ptr) (name : String) (v : UInt64) : IO Bool
+@[extern_c "leefts_doc_real"] opaque docReal (d : Ptr) (name : String) (bits : UInt64) : IO Bool
+@[extern_c "leefts_doc_free"] opaque docFree (d : Ptr) : IO Unit
+@[extern_c "leefts_add"] opaque add (idx d : Ptr) : IO Bool
+@[extern_c "leefts_delete_text"] opaque deleteText (idx : Ptr) (name s : String) : IO Bool
+@[extern_c "leefts_delete_int"] opaque deleteInt (idx : Ptr) (name : String) (v : UInt64) : IO Bool
+@[extern_c "leefts_delete_all"] opaque deleteAll (idx : Ptr) : IO Bool
+@[extern_c "leefts_commit"] opaque commit (idx : Ptr) : IO Bool
+@[extern_c "leefts_rollback"] opaque rollback (idx : Ptr) : IO Bool
+@[extern_c "leefts_num_docs"] opaque numDocs (idx : Ptr) : IO UInt64
+@[extern_c "leefts_search"] opaque search (idx : Ptr) (query fields : String) (limit offset : UInt64)
+  (snippet : String) (flags : UInt64) : IO Ptr
+@[extern_c "leefts_count"] opaque count (idx : Ptr) (query fields : String) (flags : UInt64) : IO UInt64
+@[extern_c "leefts_hits_count"] opaque hitsCount (h : Ptr) : IO UInt64
+@[extern_c "leefts_hit_score"] opaque hitScore (h : Ptr) (i : UInt64) : IO UInt64
+@[extern_c "leefts_hit_snippet"] opaque hitSnippet (h : Ptr) (i : UInt64) : IO String
+@[extern_c "leefts_hit_field_count"] opaque hitFieldCount (h : Ptr) (i : UInt64) : IO UInt64
+@[extern_c "leefts_hit_field_name"] opaque hitFieldName (h : Ptr) (i j : UInt64) : IO String
+@[extern_c "leefts_hit_field_kind"] opaque hitFieldKind (h : Ptr) (i j : UInt64) : IO UInt64
+@[extern_c "leefts_hit_text"] opaque hitText (h : Ptr) (i j : UInt64) : IO String
+@[extern_c "leefts_hit_int"] opaque hitInt (h : Ptr) (i j : UInt64) : IO UInt64
+@[extern_c "leefts_hit_real"] opaque hitReal (h : Ptr) (i j : UInt64) : IO UInt64
+@[extern_c "leefts_hits_free"] opaque hitsFree (h : Ptr) : IO Unit
+
+end C
+
+/-! ## Schemas and values -/
+
+/-- What a field holds. -/
+inductive Kind where
+  | text
+  | int
+  | real
+  deriving BEq, Repr, Inhabited
+
+/-- A field of the schema. `tokenizer` matters for text: `cjk` (the
+default: words plus single CJK characters), `default` (tantivy's: words),
+`en_stem` (English words, stemmed), `whitespace`, or `raw` (the whole value
+is one term: identifiers, tags, URLs). `fast` makes a column for sorting
+and ranges. -/
+structure Field where
+  name : String
+  kind : Kind
+  stored : Bool
+  indexed : Bool
+  fast : Bool
+  tokenizer : String
+  deriving BEq, Repr, Inhabited
+
+/-- Text cut into words (and CJK characters), searchable and stored. -/
+def Field.text (name : String) : Field := ⟨name, .text, true, true, false, "cjk"⟩
+
+/-- Text with a tokenizer of your choice, searchable and stored. -/
+def Field.textWith (name tokenizer : String) : Field := ⟨name, .text, true, true, false, tokenizer⟩
+
+/-- An exact string (an id, a tag, a path): one term, searchable, stored. -/
+def Field.string (name : String) : Field := ⟨name, .text, true, true, false, "raw"⟩
+
+/-- A 64-bit integer: searchable (`year:2020`, `year:[2000 TO 2010]`), stored. -/
+def Field.int (name : String) : Field := ⟨name, .int, true, true, true, ""⟩
+
+/-- A real number: searchable, stored. -/
+def Field.real (name : String) : Field := ⟨name, .real, true, true, true, ""⟩
+
+/-- Stored but not searchable (shown with the hits only). -/
+def Field.storedOnly (f : Field) : Field := { f with indexed := false }
+
+/-- A value of a field. -/
+inductive Value where
+  | text (s : String)
+  | int (i : Int)
+  | real (x : Float)
+  deriving BEq, Repr, Inhabited
+
+def Value.toString : Value → String
+  | .text s => s
+  | .int i => ToString.toString i
+  | .real x => ToString.toString x
+
+instance : ToString Value := ⟨Value.toString⟩
+
+/-- A document: field names with values (a field may appear more than once). -/
+abbrev Doc := List (String × Value)
+
+/-- A search result: the score (higher is better), the document's stored
+fields, and an HTML snippet when one was asked for. -/
+structure Hit where
+  score : Float
+  doc : Doc
+  snippet : String
+  deriving Inhabited
+
+/-- The first value of field `name`. -/
+def Hit.get? (h : Hit) (name : String) : Option Value :=
+  (h.doc.find? (fun p => p.1 == name)).map (·.2)
+
+/-- The first value of field `name` if it is text. -/
+def Hit.text? (h : Hit) (name : String) : Option String :=
+  match h.get? name with
+  | some (.text s) => some s
+  | _ => none
+
+/-- The first value of field `name` if it is an integer. -/
+def Hit.int? (h : Hit) (name : String) : Option Int :=
+  match h.get? name with
+  | some (.int i) => some i
+  | _ => none
+
+/-- Every value of field `name`. -/
+def Hit.getAll (h : Hit) (name : String) : List Value :=
+  (h.doc.filter (fun p => p.1 == name)).map (·.2)
+
+def two64 : Nat := 18446744073709551616
+
+def encodeInt : Int → UInt64
+  | .ofNat n => UInt64.ofNat (n % two64)
+  | .negSucc n => UInt64.ofNat (two64 - 1 - n % two64)
+
+def decodeInt (w : UInt64) : Int :=
+  let b := w.toNat
+  if b < 9223372036854775808 then .ofNat b else .negSucc (two64 - 1 - b)
+
+/-! ## Indexes -/
+
+/-- An open index. -/
+structure Index where
+  h : Ptr
+
+instance : Inhabited Index := ⟨⟨Ptr.null⟩⟩
+
+def ftsError (msg : String) : IO.Error := ⟨.other, "", "", msg⟩
+
+def lastError {α : Type} : IO (Except IO.Error α) := do
+  return .error (ftsError (← C.error))
+
+def check (b : Bool) : IO (Except IO.Error Unit) := do
+  if b then return .ok () else lastError
+
+/-- The version of tantivy in use. -/
+def version : IO String := C.version
+
+def flags (f : Field) : UInt64 :=
+  UInt64.ofNat ((if f.stored then 1 else 0) + (if f.indexed then 2 else 0) + (if f.fast then 4 else 0))
+
+def addFields (sb : Ptr) : List Field → IO (Except IO.Error Unit)
+  | [] => pure (.ok ())
+  | f :: fs => do
+    let ok : Bool ← match f.kind with
+      | .text => C.schemaText sb f.name (if f.tokenizer == "" then "cjk" else f.tokenizer) (flags f)
+      | .int => C.schemaI64 sb f.name (flags f)
+      | .real => C.schemaF64 sb f.name (flags f)
+    if ok then addFields sb fs else lastError
+
+def build (dir : String) (mode : Nat) (fields : List Field) : IO (Except IO.Error Index) := do
+  let sb ← C.schemaNew
+  match ← addFields sb fields with
+  | .error e =>
+    C.schemaFree sb
+    return .error e
+  | .ok _ =>
+    let h ← C.create sb dir (UInt64.ofNat mode)
+    if h.isNull then lastError else return .ok ⟨h⟩
+
+/-- A new index with these fields, in directory `dir` (created if missing;
+an error if an index is already there), or in memory when `dir` is `""`. -/
+def create (dir : String) (fields : List Field) : IO (Except IO.Error Index) :=
+  build dir 0 fields
+
+/-- The index in `dir` if there is one (its schema must equal `fields`),
+else a new one. -/
+def openOrCreate (dir : String) (fields : List Field) : IO (Except IO.Error Index) :=
+  build dir 1 fields
+
+/-- The index in `dir`, with the schema it was made with. -/
+def openDir (dir : String) : IO (Except IO.Error Index) := do
+  let h ← C.openDir dir
+  if h.isNull then lastError else return .ok ⟨h⟩
+
+/-- Closes the index; changes not committed are lost. -/
+def Index.close (idx : Index) : IO Unit := C.close idx.h
+
+/-- The schema's fields, as names and kinds. -/
+def Index.fields (idx : Index) : IO (List (String × Kind)) := do
+  let n := (← C.fieldCount idx.h).toNat
+  let mut r : List (String × Kind) := []
+  for i in List.range n do
+    let k := (← C.fieldKind idx.h (UInt64.ofNat i)).toNat
+    let kind := if k == 2 then Kind.int else if k == 3 then Kind.real else Kind.text
+    let name ← C.fieldName idx.h (UInt64.ofNat i)
+    r := r ++ [(name, kind)]
+  return r
+
+def addValues (d : Ptr) : Doc → IO (Except IO.Error Unit)
+  | [] => pure (.ok ())
+  | (name, v) :: rest => do
+    let ok : Bool ← match v with
+      | .text s => C.docText d name s
+      | .int i => C.docInt d name (encodeInt i)
+      | .real x => C.docReal d name (UInt64.ofNat x.toBits)
+    if ok then addValues d rest else lastError
+
+/-- Adds a document (visible after `commit`). -/
+def Index.add (idx : Index) (doc : Doc) : IO (Except IO.Error Unit) := do
+  let d ← C.docNew idx.h
+  match ← addValues d doc with
+  | .error e =>
+    C.docFree d
+    return .error e
+  | .ok _ => check (← C.add idx.h d)
+
+/-- Adds several documents (visible after `commit`). -/
+def Index.addAll (idx : Index) : List Doc → IO (Except IO.Error Unit)
+  | [] => pure (.ok ())
+  | d :: ds => do
+    match ← idx.add d with
+    | .error e => return .error e
+    | .ok _ => idx.addAll ds
+
+/-- Deletes every document whose field `name` has the term `v`: the whole
+value of a `string` field, a single (lowercased) word of a text field, or an
+integer (after `commit`). -/
+def Index.delete (idx : Index) (name : String) (v : Value) : IO (Except IO.Error Unit) := do
+  match v with
+  | .text s => check (← C.deleteText idx.h name s)
+  | .int i => check (← C.deleteInt idx.h name (encodeInt i))
+  | .real _ => return .error (ftsError "delete: reals are not terms")
+
+/-- Deletes every document (after `commit`). -/
+def Index.deleteAll (idx : Index) : IO (Except IO.Error Unit) := do
+  check (← C.deleteAll idx.h)
+
+/-- Makes the changes since the last commit durable and searchable. -/
+def Index.commit (idx : Index) : IO (Except IO.Error Unit) := do
+  check (← C.commit idx.h)
+
+/-- Drops the changes since the last commit. -/
+def Index.rollback (idx : Index) : IO (Except IO.Error Unit) := do
+  check (← C.rollback idx.h)
+
+/-- The number of documents searches see (as of the last commit). -/
+def Index.numDocs (idx : Index) : IO Nat := do
+  return (← C.numDocs idx.h).toNat
+
+/-! ## Searching -/
+
+/-- How to search: the default fields (`[]`: every searchable text field),
+how many hits after skipping `offset`, the field to make snippets of
+(`""`: none), and whether every word must match. -/
+structure Query where
+  text : String
+  fields : List String
+  limit : Nat
+  offset : Nat
+  snippet : String
+  all : Bool
+  deriving Inhabited
+
+/-- A query over every searchable text field, the best `limit` hits. -/
+def Query.of (text : String) (limit : Nat) : Query := ⟨text, [], limit, 0, "", false⟩
+
+def value (p : Ptr) (i j : UInt64) : IO Value := do
+  let k := (← C.hitFieldKind p i j).toNat
+  if k == 2 then
+    return .int (decodeInt (← C.hitInt p i j))
+  else if k == 3 then
+    return .real (Float.ofBits (← C.hitReal p i j).toNat)
+  else
+    return .text (← C.hitText p i j)
+
+def readHits (p : Ptr) : IO (List Hit) := do
+  let n := (← C.hitsCount p).toNat
+  let mut hits : List Hit := []
+  for i in List.range n do
+    let iu := UInt64.ofNat i
+    let m := (← C.hitFieldCount p iu).toNat
+    let mut doc : Doc := []
+    for j in List.range m do
+      let ju := UInt64.ofNat j
+      let name ← C.hitFieldName p iu ju
+      let v ← value p iu ju
+      doc := doc ++ [(name, v)]
+    let score := Float.ofBits (← C.hitScore p iu).toNat
+    let snippet ← C.hitSnippet p iu
+    hits := hits ++ [⟨score, doc, snippet⟩]
+  return hits
+
+/-- Runs a query: the hits, best first. -/
+def Index.run (idx : Index) (q : Query) : IO (Except IO.Error (List Hit)) := do
+  let p ← C.search idx.h q.text (",".intercalate q.fields) (UInt64.ofNat q.limit)
+    (UInt64.ofNat q.offset) q.snippet (if q.all then 1 else 0)
+  if p.isNull then return .error (ftsError (← C.error))
+  let hits ← readHits p
+  C.hitsFree p
+  return .ok hits
+
+/-- The best `limit` hits for `query` over every searchable text field
+(any word may match; better matches score higher). -/
+def Index.search (idx : Index) (query : String) (limit : Nat) : IO (Except IO.Error (List Hit)) :=
+  idx.run (Query.of query limit)
+
+/-- As `search`, but every word must match. -/
+def Index.searchAll (idx : Index) (query : String) (limit : Nat) : IO (Except IO.Error (List Hit)) :=
+  idx.run { Query.of query limit with all := true }
+
+/-- As `search`, with an HTML snippet of field `field` in each hit
+(matches inside `<b>…</b>`). -/
+def Index.searchSnippets (idx : Index) (query : String) (limit : Nat) (field : String) :
+    IO (Except IO.Error (List Hit)) :=
+  idx.run { Query.of query limit with snippet := field }
+
+/-- A snippet as plain text: HTML entities decoded, the `<b>`/`</b>` around
+matches replaced by `before`/`after` (e.g. `"["` and `"]"`, or terminal
+colors), line breaks by spaces. -/
+def plainSnippet (html before after : String) : String :=
+  let s := ((html.replace "<b>" before).replace "</b>" after).replace "\n" " "
+  let s := ((s.replace "&quot;" "\"").replace "&#x27;" "'").replace "&#39;" "'"
+  ((s.replace "&lt;" "<").replace "&gt;" ">").replace "&amp;" "&"
+
+/-- The number of documents matching `query`. -/
+def Index.count (idx : Index) (query : String) : IO (Except IO.Error Nat) := do
+  let n ← C.count idx.h query "" 0
+  let e ← C.error
+  if e == "" then return .ok n.toNat else return .error (ftsError e)
+
+end Search
